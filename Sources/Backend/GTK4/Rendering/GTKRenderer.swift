@@ -7396,7 +7396,7 @@ private func gtkRenderStatefulView<V: View>(_ view: V) -> OpaquePointer {
                 provider.anyStorage.restoreValue(from: old)
             }
         }
-        parentHost.childStateCache[key] = providers.map { $0.anyStorage }
+        parentHost.recordChildState(key: key, storages: providers.map { $0.anyStorage })
     }
 
     let host = GTKViewHost(buildBody: {

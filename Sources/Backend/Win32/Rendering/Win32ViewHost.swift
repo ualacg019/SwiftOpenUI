@@ -117,6 +117,7 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
     /// constructs the child views again with new storages). Keyed by
     /// "<render-order index>:<view type>", as in the GTK4 view host.
     var childStateCache: [String: [AnyStateStorage]] = [:]
+    private var nextChildStateCache: [String: [AnyStateStorage]] = [:]
 
     /// Pushed entries of the NavigationStacks in this host's body, by the same
     /// positional key, so a rebuild re-opens them instead of resetting to root.
@@ -128,6 +129,12 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
     func nextChildKey(type: String) -> String {
         defer { childCounter += 1 }
         return "\(childCounter):\(type)"
+    }
+
+    /// Record a stateful child's storages for the current body pass so
+    /// unvisited keys from removed branches are pruned at the end of the pass.
+    func recordChildState(key: String, storages: [AnyStateStorage]) {
+        nextChildStateCache[key] = storages
     }
 
     public init(context: RenderContext,
@@ -256,6 +263,7 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
         let previousHost = Win32ViewHost.current
         Win32ViewHost.current = self
         childCounter = 0
+        nextChildStateCache = [:]
         defer { Win32ViewHost.current = previousHost }
 
         // Track `@Environment(Type.self)` reads so we can re-push the
@@ -277,6 +285,8 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
                 self.lock.unlock()
                 self.scheduleRebuild()
             }
+            childStateCache = nextChildStateCache
+            nextChildStateCache = [:]
             if let reads = endEnvironmentReadTracking() {
                 capturedInjectedObjects = reads
             }
@@ -287,6 +297,8 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
         #endif
 
         let result = buildBody(context)
+        childStateCache = nextChildStateCache
+        nextChildStateCache = [:]
         if let reads = endEnvironmentReadTracking() {
             capturedInjectedObjects = reads
         }

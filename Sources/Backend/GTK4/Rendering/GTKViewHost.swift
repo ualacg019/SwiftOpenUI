@@ -87,6 +87,7 @@ public class GTKViewHost: AnyViewHost, DependencyTrackingHost {
     /// unnamed structural state (and the same scheme AndroidRenderer's
     /// state cache uses). Mismatched type or storage count skips restore.
     var childStateCache: [String: [AnyStateStorage]] = [:]
+    private var nextChildStateCache: [String: [AnyStateStorage]] = [:]
     private var childStatefulCounter = 0
 
     /// Pushed entries of the NavigationStacks in this host's body, by the same
@@ -99,6 +100,12 @@ public class GTKViewHost: AnyViewHost, DependencyTrackingHost {
     func nextChildStateKey(type: String) -> String {
         defer { childStatefulCounter += 1 }
         return "\(childStatefulCounter):\(type)"
+    }
+
+    /// Record a stateful child's storages for the current body pass so
+    /// unvisited keys from removed branches are pruned at the end of the pass.
+    func recordChildState(key: String, storages: [AnyStateStorage]) {
+        nextChildStateCache[key] = storages
     }
 
     /// Objects read by body via `@Environment(Type.self)` during the
@@ -230,6 +237,7 @@ public class GTKViewHost: AnyViewHost, DependencyTrackingHost {
     func buildBodyWithTracking() -> OpaquePointer {
         // Positional keys for nested stateful children restart each pass.
         childStatefulCounter = 0
+        nextChildStateCache = [:]
 
         // Track `@Environment(Type.self)` reads so we can re-push the
         // same objects into env on rebuild even if the pushing
@@ -250,6 +258,8 @@ public class GTKViewHost: AnyViewHost, DependencyTrackingHost {
                 self.lock.unlock()
                 self.scheduleRebuild()
             }
+            childStateCache = nextChildStateCache
+            nextChildStateCache = [:]
             if let reads = endEnvironmentReadTracking() {
                 capturedInjectedObjects = reads
             }
@@ -260,6 +270,8 @@ public class GTKViewHost: AnyViewHost, DependencyTrackingHost {
         #endif
 
         let result = buildBody()
+        childStateCache = nextChildStateCache
+        nextChildStateCache = [:]
         if let reads = endEnvironmentReadTracking() {
             capturedInjectedObjects = reads
         }

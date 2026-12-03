@@ -5229,6 +5229,140 @@ extension Win32RenderTests {
             XCTFail("Expected restored matrix")
         }
     }
+
+    func testNestedChildStateSurvivesParentRebuild() throws {
+        let ctx = testContext()
+        SetWindowSubclass(testWindow, conditionalRebuildDispatchProc, 91, 0)
+        defer { RemoveWindowSubclass(testWindow, conditionalRebuildDispatchProc, 91) }
+
+        let model = ChildCacheRegressionModel()
+        model.selectedTitle = "Initial"
+        let root = winRenderView(ChildCacheConditionalParentView(model: model), in: ctx)
+        let rootHwnd = try XCTUnwrap(root)
+
+        let parentHost = try XCTUnwrap(viewHost(for: rootHwnd))
+        let storageBefore = try XCTUnwrap(
+            parentHost.childStateCache["0:ChildCacheEditorView"]?.first as? StateStorage<String>
+        )
+        XCTAssertEqual(storageBefore.value, "Initial")
+
+        storageBefore.setValue("Edited")
+        model.tick += 1
+        pumpWindowMessages(for: testWindow, timeoutMs: 30)
+
+        let storageAfter = try XCTUnwrap(
+            parentHost.childStateCache["0:ChildCacheEditorView"]?.first as? StateStorage<String>
+        )
+        XCTAssertTrue(storageAfter !== storageBefore, "Expected parent rebuild to construct new child storage")
+        XCTAssertEqual(storageAfter.value, "Edited",
+                       "Mounted stateful child should keep its @State across parent rebuilds")
+    }
+
+    func testConditionalChildStateResetsWhenBranchUnmountsAndRemounts() throws {
+        let ctx = testContext()
+        SetWindowSubclass(testWindow, conditionalRebuildDispatchProc, 91, 0)
+        defer { RemoveWindowSubclass(testWindow, conditionalRebuildDispatchProc, 91) }
+
+        let model = ChildCacheRegressionModel()
+        model.selectedTitle = "Book 1"
+        let root = winRenderView(ChildCacheConditionalParentView(model: model), in: ctx)
+        let rootHwnd = try XCTUnwrap(root)
+
+        let parentHost = try XCTUnwrap(viewHost(for: rootHwnd))
+        let storage1 = try XCTUnwrap(
+            parentHost.childStateCache["0:ChildCacheEditorView"]?.first as? StateStorage<String>
+        )
+        XCTAssertEqual(storage1.value, "Book 1")
+        storage1.setValue("Edited Book 1")
+
+        // Unmount the conditional branch (simulates pressing Save / Back).
+        model.selectedTitle = nil
+        pumpWindowMessages(for: testWindow, timeoutMs: 30)
+        XCTAssertTrue(parentHost.childStateCache.isEmpty,
+                      "Unmounted conditional branch state must be pruned from childStateCache")
+
+        // Remount the conditional branch with a second item.
+        model.selectedTitle = "Book 2"
+        pumpWindowMessages(for: testWindow, timeoutMs: 30)
+
+        let storage2 = try XCTUnwrap(
+            parentHost.childStateCache["0:ChildCacheEditorView"]?.first as? StateStorage<String>
+        )
+        XCTAssertEqual(storage2.value, "Book 2",
+                       "Remounted conditional view must initialize with Book 2 instead of stale Book 1 state")
+    }
+
+    func testSheetStatefulContentDoesNotPolluteParentChildStateCache() throws {
+        let ctx = testContext()
+        SetWindowSubclass(testWindow, conditionalRebuildDispatchProc, 91, 0)
+        defer { RemoveWindowSubclass(testWindow, conditionalRebuildDispatchProc, 91) }
+
+        let model = ChildCacheRegressionModel()
+        model.showSheet = true
+        let root = winRenderView(ChildCacheSheetParentView(model: model), in: ctx)
+        let rootHwnd = try XCTUnwrap(root)
+
+        let parentHost = try XCTUnwrap(viewHost(for: rootHwnd))
+        XCTAssertTrue(parentHost.childStateCache.isEmpty,
+                      "Sheet content must not be cached in the presenting host's childStateCache")
+
+        // Dismiss sheet cleanly so testWindow doesn't hold an open modal.
+        model.showSheet = false
+        pumpWindowMessages(for: testWindow, timeoutMs: 30)
+    }
+}
+
+@Observable
+private final class ChildCacheRegressionModel {
+    var selectedTitle: String? = nil
+    var tick: Int = 0
+    var showSheet: Bool = false
+}
+
+private struct ChildCacheEditorView: View {
+    @State private var text: String
+
+    init(initialText: String) {
+        _text = State(wrappedValue: initialText)
+    }
+
+    var body: some View {
+        Text(text)
+    }
+}
+
+private struct ChildCacheConditionalParentView: View {
+    let model: ChildCacheRegressionModel
+
+    var body: some View {
+        let _ = model.tick
+        if let title = model.selectedTitle {
+            ChildCacheEditorView(initialText: title)
+        } else {
+            Text("Shelf")
+        }
+    }
+}
+
+private struct ChildCacheSheetParentView: View {
+    let model: ChildCacheRegressionModel
+
+    var body: some View {
+        @Bindable var bindable = model
+        Text("Root")
+            .sheet(isPresented: $bindable.showSheet) {
+                ChildCacheEditorView(initialText: "New Book")
+            }
+    }
+}
+
+private func viewHost(for hwnd: HWND) -> Win32ViewHost? {
+    guard className(of: hwnd) == "SwiftUIContainer" else { return nil }
+    let userData = win32_GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+    guard userData != 0 else { return nil }
+    return Unmanaged<Win32ViewHost>.fromOpaque(
+        UnsafeMutableRawPointer(bitPattern: Int(userData))!
+    ).takeUnretainedValue()
 }
 
 private func findFirstViewHost(in parent: HWND, excluding: HWND) -> Win32ViewHost? {

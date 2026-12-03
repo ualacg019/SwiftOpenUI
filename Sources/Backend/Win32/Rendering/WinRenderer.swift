@@ -85,7 +85,7 @@ private func winRenderStatefulView<V: View>(_ view: V, in context: RenderContext
                 provider.anyStorage.restoreValue(from: old)
             }
         }
-        parentHost.childStateCache[key] = providers.map { $0.anyStorage }
+        parentHost.recordChildState(key: key, storages: providers.map { $0.anyStorage })
     }
 
     let host = Win32ViewHost(
@@ -5087,6 +5087,8 @@ private func win32PresentSheet<Sheet: View>(
         env.dismiss = DismissAction { DestroyWindow(sheetHwnd) }
     }
     setCurrentEnvironment(env)
+    let previousHost = Win32ViewHost.current
+    Win32ViewHost.current = nil
     if let sheetChild = winRenderView(sheet, in: sheetContext) {
         var rect = RECT()
         GetClientRect(sheetHwnd, &rect)
@@ -5100,6 +5102,7 @@ private func win32PresentSheet<Sheet: View>(
             UINT(SWP_NOZORDER)
         )
     }
+    Win32ViewHost.current = previousHost
     setCurrentEnvironment(previousEnv)
 
     let infoPtr = Unmanaged.passRetained(dismissInfo).toOpaque()
