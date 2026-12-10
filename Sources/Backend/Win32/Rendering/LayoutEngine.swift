@@ -417,18 +417,34 @@ func performZStackLayout(container: HWND, info: ZStackLayoutInfo) {
     applyZStackOrder(info.children)
 }
 
+/// Recursively ensures `hwnd` and its child controls carry `WS_CLIPSIBLINGS`
+/// so nested GDI/D2D descendants inside a lower ZStack sibling do not paint
+/// over higher ZStack siblings.
+func applyClipSiblingsRecursively(to hwnd: HWND) {
+    let clipBit = LONG_PTR(WS_CLIPSIBLINGS)
+    let style = win32_GetWindowLongPtrW(hwnd, GWL_STYLE)
+    if (style & clipBit) == 0 {
+        win32_SetWindowLongPtrW(hwnd, GWL_STYLE, style | clipBit)
+        SetWindowPos(
+            hwnd, nil, 0, 0, 0, 0,
+            UINT(SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        )
+    }
+    var child = GetWindow(hwnd, UINT(GW_CHILD))
+    while let c = child {
+        applyClipSiblingsRecursively(to: c)
+        child = GetWindow(c, UINT(GW_HWNDNEXT))
+    }
+}
+
 /// Ensures ZStack/Overlay children clip siblings cleanly and follow SwiftUI
 /// front-to-back Z-order (`children.last` topmost, `children.first` backmost).
 /// Win32's `CreateWindowExW` appends new `WS_CHILD` windows to the bottom of
 /// the sibling Z-order, which is the opposite of SwiftUI's declaration order.
 func applyZStackOrder(_ children: [HWND]) {
     guard !children.isEmpty else { return }
-    let clipBit = LONG_PTR(WS_CLIPSIBLINGS)
     for child in children {
-        let style = win32_GetWindowLongPtrW(child, GWL_STYLE)
-        if (style & clipBit) == 0 {
-            win32_SetWindowLongPtrW(child, GWL_STYLE, style | clipBit)
-        }
+        applyClipSiblingsRecursively(to: child)
     }
     var insertAfter: HWND? = nil // HWND_TOP
     for child in children.reversed() {

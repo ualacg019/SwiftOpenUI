@@ -172,6 +172,9 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
     public func addChild(_ child: HWND) {
         currentChild = child
         SetParent(child, container)
+        if (win32_GetWindowLongPtrW(container, GWL_STYLE) & LONG_PTR(WS_CLIPSIBLINGS)) != 0 {
+            applyClipSiblingsRecursively(to: child)
+        }
         invalidateInheritedBackgrounds()
         syncExpandFlagsFromChild()
 
@@ -439,6 +442,9 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
 
         if let newChild = newChild {
             currentChild = newChild
+            if (win32_GetWindowLongPtrW(container, GWL_STYLE) & LONG_PTR(WS_CLIPSIBLINGS)) != 0 {
+                applyClipSiblingsRecursively(to: newChild)
+            }
             syncExpandFlagsFromChild()
             layoutChild()
             captureRetainedDescriptorState()

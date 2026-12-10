@@ -7465,27 +7465,26 @@ extension GeometryReader: WinRenderable {
         let availW = Double(parentRect.right - parentRect.left)
         let availH = Double(parentRect.bottom - parentRect.top)
 
-        // Use parent size or a default (300x200pt) if parent hasn't been sized
-        // yet. Sizes stay in pixels for the HWNDs; the proxy that user code
-        // reads gets logical points, matching .frame() and friends.
         let scale = dpiScaleFactor(for: context.parent)
-        let proxyW = availW > 0 ? availW : 300 * scale
-        let proxyH = availH > 0 ? availH : 200 * scale
-
         let capturedEnv = getCurrentEnvironment()
-        let proxy = GeometryProxy(size: GeometrySize(width: proxyW / scale, height: proxyH / scale))
-        let childView = content(proxy)
 
-        let childContext = RenderContext(parent: container, hInstance: context.hInstance)
-        let initialChild = winRenderView(childView, in: childContext)
-        if let childHwnd = initialChild {
-            SetWindowPos(childHwnd, nil, 0, 0, Int32(proxyW), Int32(proxyH), UINT(SWP_NOZORDER))
+        var initialChild: HWND? = nil
+        var initialW: Int32 = 0
+        var initialH: Int32 = 0
+
+        if availW > 0 && availH > 0 {
+            let proxy = GeometryProxy(size: GeometrySize(width: availW / scale, height: availH / scale))
+            let childView = content(proxy)
+            let childContext = RenderContext(parent: container, hInstance: context.hInstance)
+            initialChild = winRenderView(childView, in: childContext)
+            initialW = Int32(availW)
+            initialH = Int32(availH)
+            if let childHwnd = initialChild {
+                SetWindowPos(childHwnd, nil, 0, 0, initialW, initialH, UINT(SWP_NOZORDER))
+            }
+            SetWindowPos(container, nil, 0, 0, initialW, initialH,
+                         UINT(SWP_NOZORDER | SWP_NOMOVE))
         }
-
-        let initialW = Int32(proxyW)
-        let initialH = Int32(proxyH)
-        SetWindowPos(container, nil, 0, 0, initialW, initialH,
-                     UINT(SWP_NOZORDER | SWP_NOMOVE))
 
         let state = GeometryReaderState(
             hInstance: context.hInstance,
@@ -8429,6 +8428,8 @@ private final class TranslucentScrimState {
     var cachedBitmap: HBITMAP?
     var cachedW: Int32 = 0
     var cachedH: Int32 = 0
+    var cachedBelowW: Int32 = 0
+    var cachedBelowH: Int32 = 0
     var isCapturing = false
 
     init(red: Double, green: Double, blue: Double, alpha: Double) {
@@ -8445,6 +8446,8 @@ private final class TranslucentScrimState {
         }
         cachedW = 0
         cachedH = 0
+        cachedBelowW = 0
+        cachedBelowH = 0
     }
 
     deinit {
@@ -8506,6 +8509,8 @@ private func buildScrimBitmap(hwnd: HWND, state: TranslucentScrimState, w: Int32
         let bh = belowRect.bottom - belowRect.top
 
         if bw > 0, bh > 0 {
+            state.cachedBelowW = bw
+            state.cachedBelowH = bh
             let capDC = CreateCompatibleDC(screenDC)
             let capBmp = CreateCompatibleBitmap(screenDC, bw, bh)
             if let capDC, let capBmp {
@@ -8580,7 +8585,15 @@ private let translucentScrimProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, 
             let w = rect.right - rect.left
             let h = rect.bottom - rect.top
             if w > 0, h > 0 {
-                if state.cachedBitmap == nil || state.cachedW != w || state.cachedH != h {
+                var needsRefresh = (state.cachedBitmap == nil || state.cachedW != w || state.cachedH != h)
+                if !needsRefresh, let belowHwnd = findUnderlyingZStackSibling(for: hwnd) {
+                    var br = RECT()
+                    GetClientRect(belowHwnd, &br)
+                    if (br.right - br.left) != state.cachedBelowW || (br.bottom - br.top) != state.cachedBelowH {
+                        needsRefresh = true
+                    }
+                }
+                if needsRefresh {
                     state.invalidateCache()
                     state.cachedBitmap = buildScrimBitmap(hwnd: hwnd, state: state, w: w, h: h)
                     state.cachedW = w
@@ -8648,6 +8661,14 @@ extension OpacityView: WinRenderable {
             let statePtr = Unmanaged.passRetained(state).toOpaque()
             if !SetWindowSubclass(hwnd, translucentScrimProc, 82, DWORD_PTR(UInt(bitPattern: statePtr))) {
                 Unmanaged<TranslucentScrimState>.fromOpaque(statePtr).release()
+            } else {
+                // Re-capture backdrop once deferred ViewHosts / GeometryReaders settle
+                let root = findRootWindow(from: context.parent)
+                runOnMainThread(hwnd: root) { [weak state] in
+                    guard let state, IsWindow(hwnd) else { return }
+                    state.invalidateCache()
+                    InvalidateRect(hwnd, nil, false)
+                }
             }
             return hwnd
         }
