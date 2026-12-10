@@ -2112,6 +2112,7 @@ extension ZStack: WinRenderable {
                 SetWindowPos(child, nil, Int32(p.origin.x), Int32(p.origin.y),
                              Int32(p.size.width), Int32(p.size.height), UINT(SWP_NOZORDER))
             }
+            applyZStackOrder(childHwnds)
         } else {
             // Has expanding children — fall back to native ZStack layout
             let naturalSize = computeZStackNaturalSize(info: info)
@@ -2942,8 +2943,8 @@ extension BackgroundView: WinRenderable {
 
         let childContext = RenderContext(parent: container, hInstance: context.hInstance)
 
-        // Background first so it sits behind the content (Win32 places each
-        // newly created child at the top of the Z-order).
+        // Render background then content; applyZStackOrder places child in front
+        // of bgHwnd in Win32 Z-order.
         let bgHwnd = winRenderView(background, in: childContext)
 
         guard let child = winRenderView(content, in: childContext) else { return container }
@@ -2975,6 +2976,9 @@ extension BackgroundView: WinRenderable {
                                  alignment: alignment)
         }
         SetWindowPos(child, nil, 0, 0, w, h, UINT(SWP_NOZORDER))
+        if let bgHwnd {
+            applyZStackOrder([bgHwnd, child])
+        }
 
         let info = BackgroundShapeInfo(content: child, background: bgHwnd,
                                        backgroundNatural: bgNatural,
@@ -5346,6 +5350,7 @@ extension OverlayView: WinRenderable {
 
             // Install WM_SIZE handler so both content and overlay
             // resize when a parent (e.g. FrameView) resizes us.
+            applyZStackOrder([contentHwnd, overlayHwnd])
             let overlayInfo = OverlayInfo(content: contentHwnd, overlay: overlayHwnd,
                                           isShapeFill: isShapeFill)
             let infoPtr = Unmanaged.passRetained(overlayInfo).toOpaque()
@@ -7451,6 +7456,8 @@ extension GeometryReader: WinRenderable {
             0, 0, 0, 0,
             context.parent, nil, context.hInstance, nil
         )!
+        markExpandWidth(container)
+        markExpandHeight(container)
 
         // Measure the parent to get available size
         var parentRect = RECT()
@@ -7465,18 +7472,116 @@ extension GeometryReader: WinRenderable {
         let proxyW = availW > 0 ? availW : 300 * scale
         let proxyH = availH > 0 ? availH : 200 * scale
 
+        let capturedEnv = getCurrentEnvironment()
         let proxy = GeometryProxy(size: GeometrySize(width: proxyW / scale, height: proxyH / scale))
         let childView = content(proxy)
 
         let childContext = RenderContext(parent: container, hInstance: context.hInstance)
-        if let childHwnd = winRenderView(childView, in: childContext) {
+        let initialChild = winRenderView(childView, in: childContext)
+        if let childHwnd = initialChild {
             SetWindowPos(childHwnd, nil, 0, 0, Int32(proxyW), Int32(proxyH), UINT(SWP_NOZORDER))
         }
 
-        SetWindowPos(container, nil, 0, 0, Int32(proxyW), Int32(proxyH),
+        let initialW = Int32(proxyW)
+        let initialH = Int32(proxyH)
+        SetWindowPos(container, nil, 0, 0, initialW, initialH,
                      UINT(SWP_NOZORDER | SWP_NOMOVE))
 
+        let state = GeometryReaderState(
+            hInstance: context.hInstance,
+            capturedEnvironment: capturedEnv,
+            currentChild: initialChild,
+            lastWidth: initialW,
+            lastHeight: initialH,
+            buildContent: { newProxy in content(newProxy) }
+        )
+        let statePtr = Unmanaged.passRetained(state).toOpaque()
+        if !SetWindowSubclass(container, geometryReaderProc, 74, DWORD_PTR(UInt(bitPattern: statePtr))) {
+            Unmanaged<GeometryReaderState>.fromOpaque(statePtr).release()
+        }
+
         return container
+    }
+}
+
+private final class GeometryReaderState {
+    let hInstance: HINSTANCE
+    let capturedEnvironment: EnvironmentValues
+    var currentChild: HWND?
+    var lastWidth: Int32
+    var lastHeight: Int32
+    var isUpdating = false
+    let buildContent: (GeometryProxy) -> AnyView
+
+    init<V: View>(
+        hInstance: HINSTANCE,
+        capturedEnvironment: EnvironmentValues,
+        currentChild: HWND?,
+        lastWidth: Int32,
+        lastHeight: Int32,
+        buildContent: @escaping (GeometryProxy) -> V
+    ) {
+        self.hInstance = hInstance
+        self.capturedEnvironment = capturedEnvironment
+        self.currentChild = currentChild
+        self.lastWidth = lastWidth
+        self.lastHeight = lastHeight
+        self.buildContent = { AnyView(buildContent($0)) }
+    }
+}
+
+private let geometryReaderProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubclass, dwRefData) in
+    guard dwRefData != 0 else { return DefSubclassProc(hwnd, uMsg, wParam, lParam) }
+    let state = Unmanaged<GeometryReaderState>.fromOpaque(
+        UnsafeMutableRawPointer(bitPattern: UInt(dwRefData))!
+    ).takeUnretainedValue()
+
+    switch uMsg {
+    case UINT(WM_SIZE):
+        var rect = RECT()
+        GetClientRect(hwnd, &rect)
+        let w = rect.right - rect.left
+        let h = rect.bottom - rect.top
+        guard w > 0, h > 0, !state.isUpdating else { return 0 }
+
+        if w != state.lastWidth || h != state.lastHeight {
+            state.isUpdating = true
+            defer { state.isUpdating = false }
+            state.lastWidth = w
+            state.lastHeight = h
+
+            if let old = state.currentChild {
+                DestroyWindow(old)
+                state.currentChild = nil
+            }
+
+            let scale = dpiScaleFactor(for: hwnd!)
+            let proxy = GeometryProxy(size: GeometrySize(width: Double(w) / scale, height: Double(h) / scale))
+
+            let prevEnv = getCurrentEnvironment()
+            setCurrentEnvironment(state.capturedEnvironment)
+            let childCtx = RenderContext(parent: hwnd!, hInstance: state.hInstance)
+            let newChild = winRenderView(state.buildContent(proxy), in: childCtx)
+            setCurrentEnvironment(prevEnv)
+
+            if let newChild {
+                state.currentChild = newChild
+                SetWindowPos(newChild, nil, 0, 0, w, h, UINT(SWP_NOZORDER))
+            }
+        } else if let child = state.currentChild {
+            SetWindowPos(child, nil, 0, 0, w, h, UINT(SWP_NOZORDER))
+        }
+        return 0
+
+    case UINT(WM_NCDESTROY):
+        Unmanaged<GeometryReaderState>.fromOpaque(
+            UnsafeMutableRawPointer(bitPattern: UInt(dwRefData))!
+        ).release()
+        RemoveWindowSubclass(hwnd, geometryReaderProc, uIdSubclass)
+        return DefSubclassProc(hwnd, uMsg, wParam, lParam)
+
+    default:
+        return DefSubclassProc(hwnd, uMsg, wParam, lParam)
     }
 }
 
@@ -7877,20 +7982,58 @@ extension HelpView: WinRenderable {
     }
 }
 
+private func applyCornerRadiusRegion(hwnd: HWND, radius: CGFloat) {
+    guard radius > 0 else { return }
+    var r = RECT()
+    GetClientRect(hwnd, &r)
+    let w = r.right - r.left
+    let h = r.bottom - r.top
+    guard w > 0, h > 0 else { return }
+    let rx = px(Double(radius), for: hwnd)
+    let ry = rx
+    let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, rx * 2, ry * 2)
+    // SetWindowRgn takes ownership of the region — do not delete
+    SetWindowRgn(hwnd, rgn, true)
+}
+
+private final class CornerRadiusState {
+    let radius: CGFloat
+    init(radius: CGFloat) { self.radius = radius }
+}
+
+private let cornerRadiusProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubclass, dwRefData) in
+    let res = DefSubclassProc(hwnd, uMsg, wParam, lParam)
+    switch uMsg {
+    case UINT(WM_SIZE):
+        if dwRefData != 0, let hwnd {
+            let state = Unmanaged<CornerRadiusState>.fromOpaque(
+                UnsafeMutableRawPointer(bitPattern: UInt(dwRefData))!
+            ).takeUnretainedValue()
+            applyCornerRadiusRegion(hwnd: hwnd, radius: state.radius)
+        }
+    case UINT(WM_NCDESTROY):
+        if dwRefData != 0 {
+            Unmanaged<CornerRadiusState>.fromOpaque(
+                UnsafeMutableRawPointer(bitPattern: UInt(dwRefData))!
+            ).release()
+        }
+        RemoveWindowSubclass(hwnd, cornerRadiusProc, uIdSubclass)
+    default:
+        break
+    }
+    return res
+}
+
 extension CornerRadiusView: WinRenderable {
     public func winCreateWidget(in context: RenderContext) -> HWND? {
         guard let hwnd = winRenderView(content, in: context) else { return nil }
         if radius > 0 {
-            // Use Win32 region clipping to round corners on any HWND
-            var r = RECT()
-            GetWindowRect(hwnd, &r)
-            let w = r.right - r.left
-            let h = r.bottom - r.top
-            let rx = px(Double(radius), for: hwnd)
-            let ry = rx
-            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, rx * 2, ry * 2)
-            // SetWindowRgn takes ownership of the region — do not delete
-            SetWindowRgn(hwnd, rgn, true)
+            applyCornerRadiusRegion(hwnd: hwnd, radius: radius)
+            let state = CornerRadiusState(radius: radius)
+            let statePtr = Unmanaged.passRetained(state).toOpaque()
+            if !SetWindowSubclass(hwnd, cornerRadiusProc, 78, DWORD_PTR(UInt(bitPattern: statePtr))) {
+                Unmanaged<CornerRadiusState>.fromOpaque(statePtr).release()
+            }
         }
         return hwnd
     }
@@ -8204,8 +8347,311 @@ extension RotationView: WinRenderable {
 
 // MARK: - Animation/effect stubs (render content, ignore effects for now)
 
+fileprivate struct Win32SolidColorSpec {
+    let red: Double
+    let green: Double
+    let blue: Double
+    let alpha: Double
+    let expandsWidth: Bool
+    let expandsHeight: Bool
+    let fixedWidth: Double?
+    let fixedHeight: Double?
+    let maxWidth: Double?
+    let maxHeight: Double?
+}
+
+fileprivate protocol _Win32SolidColorExtractable {
+    var _win32SolidColorSpec: Win32SolidColorSpec? { get }
+}
+
+extension Color: _Win32SolidColorExtractable {
+    fileprivate var _win32SolidColorSpec: Win32SolidColorSpec? {
+        Win32SolidColorSpec(
+            red: red, green: green, blue: blue, alpha: alpha,
+            expandsWidth: true, expandsHeight: true,
+            fixedWidth: nil, fixedHeight: nil,
+            maxWidth: nil, maxHeight: nil
+        )
+    }
+}
+
+extension VStack: _Win32SolidColorExtractable {
+    fileprivate var _win32SolidColorSpec: Win32SolidColorSpec? {
+        (content as? any _Win32SolidColorExtractable)?._win32SolidColorSpec
+    }
+}
+
+extension HStack: _Win32SolidColorExtractable {
+    fileprivate var _win32SolidColorSpec: Win32SolidColorSpec? {
+        (content as? any _Win32SolidColorExtractable)?._win32SolidColorSpec
+    }
+}
+
+extension FrameView: _Win32SolidColorExtractable {
+    fileprivate var _win32SolidColorSpec: Win32SolidColorSpec? {
+        guard let inner = (content as? any _Win32SolidColorExtractable)?._win32SolidColorSpec else {
+            return nil
+        }
+        let expW = (maxWidth == .infinity) || (inner.expandsWidth && width == nil && maxWidth == nil)
+        let expH = (maxHeight == .infinity) || (inner.expandsHeight && height == nil && maxHeight == nil)
+        return Win32SolidColorSpec(
+            red: inner.red, green: inner.green, blue: inner.blue, alpha: inner.alpha,
+            expandsWidth: expW, expandsHeight: expH,
+            fixedWidth: width ?? inner.fixedWidth,
+            fixedHeight: height ?? inner.fixedHeight,
+            maxWidth: maxWidth ?? inner.maxWidth,
+            maxHeight: maxHeight ?? inner.maxHeight
+        )
+    }
+}
+
+extension OpacityView: _Win32SolidColorExtractable {
+    fileprivate var _win32SolidColorSpec: Win32SolidColorSpec? {
+        guard let inner = (content as? any _Win32SolidColorExtractable)?._win32SolidColorSpec else {
+            return nil
+        }
+        return Win32SolidColorSpec(
+            red: inner.red, green: inner.green, blue: inner.blue,
+            alpha: inner.alpha * opacity,
+            expandsWidth: inner.expandsWidth, expandsHeight: inner.expandsHeight,
+            fixedWidth: inner.fixedWidth, fixedHeight: inner.fixedHeight,
+            maxWidth: inner.maxWidth, maxHeight: inner.maxHeight
+        )
+    }
+}
+
+private final class TranslucentScrimState {
+    let red: Double
+    let green: Double
+    let blue: Double
+    let alpha: Double
+    var backgroundCache = InheritedBackgroundCache()
+    var cachedBitmap: HBITMAP?
+    var cachedW: Int32 = 0
+    var cachedH: Int32 = 0
+    var isCapturing = false
+
+    init(red: Double, green: Double, blue: Double, alpha: Double) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.alpha = max(0.0, min(1.0, alpha))
+    }
+
+    func invalidateCache() {
+        if let bmp = cachedBitmap {
+            DeleteObject(bmp)
+            cachedBitmap = nil
+        }
+        cachedW = 0
+        cachedH = 0
+    }
+
+    deinit {
+        invalidateCache()
+    }
+}
+
+/// Walks up ancestor chain to find the nearest underlying sibling HWND in an enclosing ZStack.
+private func findUnderlyingZStackSibling(for hwnd: HWND) -> HWND? {
+    let root = findRootWindow(from: hwnd)
+    var current: HWND? = hwnd
+    while let node = current, node != root {
+        if let nextSibling = GetWindow(node, UINT(GW_HWNDNEXT)) {
+            if let parent = GetParent(node), hostedNodeKind(of: parent) == .zStack {
+                return nextSibling
+            }
+        }
+        current = GetParent(node)
+    }
+    return nil
+}
+
+private func buildScrimBitmap(hwnd: HWND, state: TranslucentScrimState, w: Int32, h: Int32) -> HBITMAP? {
+    guard w > 0, h > 0 else { return nil }
+    let screenDC = GetDC(nil)
+    guard let screenDC else { return nil }
+    defer { ReleaseDC(nil, screenDC) }
+
+    let memDC = CreateCompatibleDC(screenDC)
+    guard let memDC else { return nil }
+    defer { DeleteDC(memDC) }
+
+    let bmp = CreateCompatibleBitmap(screenDC, w, h)
+    guard let bmp else { return nil }
+    let oldBmp = SelectObject(memDC, bmp)
+    defer { SelectObject(memDC, oldBmp) }
+
+    // 1. Base fill using inherited background (clean fallback if no sibling exists)
+    let bg = state.backgroundCache.color(for: hwnd)
+    let bgBrush = CreateSolidBrush(win32_RGB(
+        UInt8((bg.r * 255).rounded()),
+        UInt8((bg.g * 255).rounded()),
+        UInt8((bg.b * 255).rounded())
+    ))
+    var fullRect = RECT(left: 0, top: 0, right: w, bottom: h)
+    if let bgBrush {
+        FillRect(memDC, &fullRect, bgBrush)
+        DeleteObject(bgBrush)
+    }
+
+    // 2. Capture underlying ZStack sibling if present and not re-entering
+    if !state.isCapturing, let belowHwnd = findUnderlyingZStackSibling(for: hwnd) {
+        state.isCapturing = true
+        defer { state.isCapturing = false }
+
+        var belowRect = RECT()
+        GetClientRect(belowHwnd, &belowRect)
+        let bw = belowRect.right - belowRect.left
+        let bh = belowRect.bottom - belowRect.top
+
+        if bw > 0, bh > 0 {
+            let capDC = CreateCompatibleDC(screenDC)
+            let capBmp = CreateCompatibleBitmap(screenDC, bw, bh)
+            if let capDC, let capBmp {
+                let oldCapBmp = SelectObject(capDC, capBmp)
+                // PW_RENDERFULLCONTENT = 0x00000002 (captures D2D + GDI children)
+                let ok = PrintWindow(belowHwnd, capDC, UINT(0x00000002))
+                if ok {
+                    var offsetPt = POINT(x: 0, y: 0)
+                    _ = MapWindowPoints(hwnd, belowHwnd, &offsetPt, 1)
+                    BitBlt(memDC, 0, 0, w, h, capDC, offsetPt.x, offsetPt.y, DWORD(SRCCOPY))
+                }
+                SelectObject(capDC, oldCapBmp)
+            }
+            if let capBmp { DeleteObject(capBmp) }
+            if let capDC { DeleteDC(capDC) }
+        }
+    }
+
+    // 3. Alpha-composite the tint color over the captured backdrop
+    let alphaByte = UInt8((state.alpha * 255.0).rounded())
+    if alphaByte > 0 {
+        let tintDC = CreateCompatibleDC(screenDC)
+        let tintBmp = CreateCompatibleBitmap(screenDC, 1, 1)
+        if let tintDC, let tintBmp {
+            let oldTintBmp = SelectObject(tintDC, tintBmp)
+            let tintBrush = CreateSolidBrush(win32_RGB(
+                UInt8((state.red * 255.0).rounded()),
+                UInt8((state.green * 255.0).rounded()),
+                UInt8((state.blue * 255.0).rounded())
+            ))
+            var pixelRect = RECT(left: 0, top: 0, right: 1, bottom: 1)
+            if let tintBrush {
+                FillRect(tintDC, &pixelRect, tintBrush)
+                DeleteObject(tintBrush)
+            }
+            var bf = BLENDFUNCTION()
+            bf.BlendOp = BYTE(AC_SRC_OVER)
+            bf.BlendFlags = 0
+            bf.SourceConstantAlpha = alphaByte
+            bf.AlphaFormat = 0
+            _ = GdiAlphaBlend(memDC, 0, 0, w, h, tintDC, 0, 0, 1, 1, bf)
+            SelectObject(tintDC, oldTintBmp)
+        }
+        if let tintBmp { DeleteObject(tintBmp) }
+        if let tintDC { DeleteDC(tintDC) }
+    }
+
+    return bmp
+}
+
+private let translucentScrimProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubclass, dwRefData) in
+    guard dwRefData != 0 else { return DefSubclassProc(hwnd, uMsg, wParam, lParam) }
+    let state = Unmanaged<TranslucentScrimState>.fromOpaque(
+        UnsafeMutableRawPointer(bitPattern: UInt(dwRefData))!
+    ).takeUnretainedValue()
+
+    switch uMsg {
+    case UINT(WM_ERASEBKGND):
+        return 1
+
+    case UINT(WM_SIZE):
+        state.invalidateCache()
+        InvalidateRect(hwnd, nil, false)
+        return 0
+
+    case UINT(WM_PAINT):
+        var ps = PAINTSTRUCT()
+        let hdc = BeginPaint(hwnd, &ps)
+        if let hdc, let hwnd {
+            var rect = RECT()
+            GetClientRect(hwnd, &rect)
+            let w = rect.right - rect.left
+            let h = rect.bottom - rect.top
+            if w > 0, h > 0 {
+                if state.cachedBitmap == nil || state.cachedW != w || state.cachedH != h {
+                    state.invalidateCache()
+                    state.cachedBitmap = buildScrimBitmap(hwnd: hwnd, state: state, w: w, h: h)
+                    state.cachedW = w
+                    state.cachedH = h
+                }
+                if let bmp = state.cachedBitmap, let memDC = CreateCompatibleDC(hdc) {
+                    let oldBmp = SelectObject(memDC, bmp)
+                    BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, DWORD(SRCCOPY))
+                    SelectObject(memDC, oldBmp)
+                    DeleteDC(memDC)
+                }
+            }
+        }
+        EndPaint(hwnd, &ps)
+        return 0
+
+    case UINT(WM_NCDESTROY):
+        Unmanaged<TranslucentScrimState>.fromOpaque(
+            UnsafeMutableRawPointer(bitPattern: UInt(dwRefData))!
+        ).release()
+        RemoveWindowSubclass(hwnd, translucentScrimProc, uIdSubclass)
+        return DefSubclassProc(hwnd, uMsg, wParam, lParam)
+
+    default:
+        return DefSubclassProc(hwnd, uMsg, wParam, lParam)
+    }
+}
+
 extension OpacityView: WinRenderable {
     public func winCreateWidget(in context: RenderContext) -> HWND? {
+        // Translucent solid-color scrims (e.g. Color.black.opacity(0.45) or
+        // VStack { Color.black }.frame(maxWidth: .infinity, maxHeight: .infinity).opacity(0.45))
+        // composite over the underlying ZStack sibling without needing WS_EX_LAYERED manifest.
+        if opacity < 1.0, let spec = _win32SolidColorSpec {
+            registerStackClassIfNeeded(hInstance: context.hInstance)
+            let initW = spec.fixedWidth.map { px($0, for: context.parent) } ?? px(20, for: context.parent)
+            let initH = spec.fixedHeight.map { px($0, for: context.parent) } ?? px(20, for: context.parent)
+            let hwnd = CreateWindowExW(
+                0,
+                stackContainerClassName,
+                nil,
+                DWORD(WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS),
+                0, 0, initW, initH,
+                context.parent,
+                nil,
+                context.hInstance,
+                nil
+            )
+            guard let hwnd else { return nil }
+            if spec.expandsWidth {
+                markExpandWidth(hwnd)
+                if let maxW = spec.maxWidth, maxW != .infinity {
+                    setExpandMaxWidth(hwnd, px(maxW, for: context.parent))
+                }
+            }
+            if spec.expandsHeight {
+                markExpandHeight(hwnd)
+                if let maxH = spec.maxHeight, maxH != .infinity {
+                    setExpandMaxHeight(hwnd, px(maxH, for: context.parent))
+                }
+            }
+            let state = TranslucentScrimState(
+                red: spec.red, green: spec.green, blue: spec.blue, alpha: spec.alpha
+            )
+            let statePtr = Unmanaged.passRetained(state).toOpaque()
+            if !SetWindowSubclass(hwnd, translucentScrimProc, 82, DWORD_PTR(UInt(bitPattern: statePtr))) {
+                Unmanaged<TranslucentScrimState>.fromOpaque(statePtr).release()
+            }
+            return hwnd
+        }
+
         // If the content is fully D2D-renderable, render onto a D2D surface
         // with the specified opacity. Otherwise fall through to HWND rendering
         // (opacity ignored — native controls can't be alpha-blended).
@@ -9800,6 +10246,7 @@ class D2DCanvasContext {
 private class CanvasDrawState {
     let drawHandler: (DrawingContext, Int, Int) -> Void
     let sizedDrawHandler: ((DrawingContext, CGSize) -> Void)?
+    var backgroundCache = InheritedBackgroundCache()
     var renderTarget: D2DRenderTarget?
     var brush: D2DBrush?
 
@@ -9855,12 +10302,9 @@ private let canvasPaintProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSu
 
             if let rt = state.renderTarget, let brush = state.brush {
                 d2d1_RenderTarget_BeginDraw(rt)
-                // Clear with window background
-                let bgColor = GetSysColor(COLOR_WINDOW)
-                d2d1_RenderTarget_Clear(rt,
-                    Float(win32_GetRValue(bgColor)) / 255.0,
-                    Float(win32_GetGValue(bgColor)) / 255.0,
-                    Float(win32_GetBValue(bgColor)) / 255.0, 1.0)
+                // Clear with inherited parent background so Canvas blends seamlessly on custom backgrounds
+                let bg = state.backgroundCache.color(for: hwnd)
+                d2d1_RenderTarget_Clear(rt, bg.r, bg.g, bg.b, 1.0)
 
                 let d2dCtx = D2DCanvasContext(renderTarget: rt, brush: brush)
                 // Canvas coordinates are logical points: start from a

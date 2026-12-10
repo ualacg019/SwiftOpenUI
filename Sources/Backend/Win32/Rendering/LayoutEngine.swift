@@ -413,6 +413,33 @@ func performZStackLayout(container: HWND, info: ZStackLayoutInfo) {
 
         SetWindowPos(child, nil, x, y, childW, childH, UINT(SWP_NOZORDER))
     }
+
+    applyZStackOrder(info.children)
+}
+
+/// Ensures ZStack/Overlay children clip siblings cleanly and follow SwiftUI
+/// front-to-back Z-order (`children.last` topmost, `children.first` backmost).
+/// Win32's `CreateWindowExW` appends new `WS_CHILD` windows to the bottom of
+/// the sibling Z-order, which is the opposite of SwiftUI's declaration order.
+func applyZStackOrder(_ children: [HWND]) {
+    guard !children.isEmpty else { return }
+    let clipBit = LONG_PTR(WS_CLIPSIBLINGS)
+    for child in children {
+        let style = win32_GetWindowLongPtrW(child, GWL_STYLE)
+        if (style & clipBit) == 0 {
+            win32_SetWindowLongPtrW(child, GWL_STYLE, style | clipBit)
+        }
+    }
+    var insertAfter: HWND? = nil // HWND_TOP
+    for child in children.reversed() {
+        SetWindowPos(
+            child,
+            insertAfter,
+            0, 0, 0, 0,
+            UINT(SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        )
+        insertAfter = child
+    }
 }
 
 // MARK: - Spacer detection

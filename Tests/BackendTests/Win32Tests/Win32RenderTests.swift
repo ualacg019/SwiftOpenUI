@@ -5310,6 +5310,111 @@ extension Win32RenderTests {
         model.showSheet = false
         pumpWindowMessages(for: testWindow, timeoutMs: 30)
     }
+
+    func testWin32ZStackChildZOrderFrontToBack() throws {
+        let ctx = testContext()
+        let zstack = try XCTUnwrap(winRenderView(ZStack(alignment: .center) {
+            Text("Back")
+            Text("Front")
+        }, in: ctx))
+
+        let topmost = try XCTUnwrap(GetWindow(zstack, UINT(GW_CHILD)))
+        let behind = try XCTUnwrap(GetWindow(topmost, UINT(GW_HWNDNEXT)))
+        XCTAssertEqual(windowText(of: topmost), "Front")
+        XCTAssertEqual(windowText(of: behind), "Back")
+        XCTAssertNotEqual(GetWindowLongPtrW(topmost, GWL_STYLE) & LONG_PTR(WS_CLIPSIBLINGS), 0)
+        XCTAssertNotEqual(GetWindowLongPtrW(behind, GWL_STYLE) & LONG_PTR(WS_CLIPSIBLINGS), 0)
+    }
+
+    func testWin32OverlayAndBackgroundFallbackZOrder() throws {
+        let ctx = testContext()
+        let overlayContainer = try XCTUnwrap(winRenderView(
+            Text("Base").overlay(Text("Badge"), alignment: .topTrailing),
+            in: ctx
+        ))
+        let topOverlay = try XCTUnwrap(GetWindow(overlayContainer, UINT(GW_CHILD)))
+        let baseContent = try XCTUnwrap(GetWindow(topOverlay, UINT(GW_HWNDNEXT)))
+        XCTAssertEqual(windowText(of: topOverlay), "Badge")
+        XCTAssertEqual(windowText(of: baseContent), "Base")
+
+        let bgContainer = try XCTUnwrap(winRenderView(
+            Text("Foreground").background(HStack { Text("Behind") }),
+            in: ctx
+        ))
+        let topFg = try XCTUnwrap(GetWindow(bgContainer, UINT(GW_CHILD)))
+        let behindBg = try XCTUnwrap(GetWindow(topFg, UINT(GW_HWNDNEXT)))
+        XCTAssertEqual(windowText(of: topFg), "Foreground")
+        XCTAssertNotEqual(behindBg, topFg)
+    }
+
+    func testWin32OpacityScrimExpandsAndHandlesTap() throws {
+        let ctx = testContext()
+        var tapped = false
+        let zstack = try XCTUnwrap(winRenderView(ZStack(alignment: .center) {
+            VStack(spacing: 0) { Color.white }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 0) { Color.black }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .opacity(0.45)
+                .onTapGesture {
+                    tapped = true
+                }
+            Text("Card")
+        }, in: ctx))
+
+        let cardHwnd = try XCTUnwrap(GetWindow(zstack, UINT(GW_CHILD)))
+        let scrimHwnd = try XCTUnwrap(GetWindow(cardHwnd, UINT(GW_HWNDNEXT)))
+        let backdropHwnd = try XCTUnwrap(GetWindow(scrimHwnd, UINT(GW_HWNDNEXT)))
+        XCTAssertEqual(windowText(of: cardHwnd), "Card")
+        XCTAssertNotEqual(backdropHwnd, scrimHwnd)
+        XCTAssertTrue(shouldExpandWidth(scrimHwnd))
+        XCTAssertTrue(shouldExpandHeight(scrimHwnd))
+
+        SetWindowPos(zstack, nil, 0, 0, 300, 200, UINT(SWP_NOZORDER | SWP_NOMOVE))
+        _ = SendMessageW(scrimHwnd, UINT(WM_LBUTTONDOWN), 0, 0)
+        _ = SendMessageW(scrimHwnd, UINT(WM_LBUTTONUP), 0, 0)
+        XCTAssertTrue(tapped)
+    }
+
+    func testWin32GeometryReaderExpandsAndUpdatesOnResize() throws {
+        let ctx = testContext()
+        var observedWidths: [Double] = []
+        let geoHwnd = try XCTUnwrap(winRenderView(GeometryReader { proxy in
+            observedWidths.append(proxy.size.width)
+            return Text("W:\(Int(proxy.size.width.rounded()))")
+        }, in: ctx))
+
+        XCTAssertTrue(shouldExpandWidth(geoHwnd))
+        XCTAssertTrue(shouldExpandHeight(geoHwnd))
+        let countBefore = observedWidths.count
+
+        let scale = dpiScaleFactor(for: testWindow)
+        let targetW = Int32((420.0 * scale).rounded())
+        let targetH = Int32((260.0 * scale).rounded())
+        SetWindowPos(geoHwnd, nil, 0, 0, targetW, targetH, UINT(SWP_NOZORDER | SWP_NOMOVE))
+
+        XCTAssertGreaterThan(observedWidths.count, countBefore)
+        XCTAssertEqual(observedWidths.last ?? 0, 420.0, accuracy: 1.0)
+        let child = try XCTUnwrap(GetWindow(geoHwnd, UINT(GW_CHILD)))
+        XCTAssertEqual(windowText(of: child), "W:420")
+    }
+
+    func testWin32CornerRadiusUpdatesRegionOnResize() throws {
+        let ctx = testContext()
+        let rounded = try XCTUnwrap(winRenderView(
+            VStack(spacing: 0) { Color.blue }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .cornerRadius(12),
+            in: ctx
+        ))
+
+        SetWindowPos(rounded, nil, 0, 0, 280, 180, UINT(SWP_NOZORDER | SWP_NOMOVE))
+        var rgnBox = RECT()
+        let rgnType = GetWindowRgnBox(rounded, &rgnBox)
+        XCTAssertNotEqual(rgnType, ERROR)
+        XCTAssertGreaterThanOrEqual(rgnBox.right - rgnBox.left, 270)
+        XCTAssertGreaterThanOrEqual(rgnBox.bottom - rgnBox.top, 170)
+    }
 }
 
 @Observable
