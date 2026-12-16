@@ -806,7 +806,7 @@ public struct Win32Backend: RenderBackend {
                 // Intercept keyboard shortcuts at the message pump level
                 // so they fire regardless of which control has focus.
                 if msg.message == UINT(WM_KEYDOWN) || msg.message == UINT(WM_SYSKEYDOWN) {
-                    if win32DispatchKeyboardShortcut(wParam: msg.wParam, hwnd: msg.hwnd!) {
+                    if let msgHwnd = msg.hwnd, win32DispatchKeyboardShortcut(wParam: msg.wParam, hwnd: msgHwnd) {
                         continue // swallow the message
                     }
                 }
@@ -851,22 +851,12 @@ internal func win32PumpFoundationRunLoopOnce(maxIterations: Int = 8) {
             break
         }
     }
-    _ = RunLoop.main.run(mode: .common, before: Date())
 }
 
 /// Compute how long the hybrid Win32 message loop should sleep (in ms) before the next
 /// Foundation timer is due, clamped to [0, maxWaitMs].
 internal func win32ComputeRunLoopWaitMs(maxWaitMs: DWORD = 16) -> DWORD {
-    let defaultDate = RunLoop.main.limitDate(forMode: .default)
-    let commonDate = RunLoop.main.limitDate(forMode: .common)
-    let earliest: Date?
-    switch (defaultDate, commonDate) {
-    case let (d?, c?): earliest = min(d, c)
-    case let (d?, nil): earliest = d
-    case let (nil, c?): earliest = c
-    case (nil, nil): earliest = nil
-    }
-    guard let nextDate = earliest else { return maxWaitMs }
+    guard let nextDate = RunLoop.main.limitDate(forMode: .default) else { return maxWaitMs }
     let intervalMs = nextDate.timeIntervalSinceNow * 1000.0
     if intervalMs <= 0 {
         return 0

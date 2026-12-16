@@ -96,6 +96,8 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
     private var suppressFocusRestoreOnce = false
     private var interactiveUpdateDepth = 0
     private var rebuildDeferredDuringInteraction = false
+    public private(set) var isRebuilding = false
+    private var hasMirroredRegion = false
 
     /// Current child HWND inside the container.
     private var currentChild: HWND?
@@ -423,6 +425,12 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
             return
         }
 
+        isRebuilding = true
+        defer { isRebuilding = false }
+
+        let oldExpandedW = shouldExpandWidth(container)
+        let oldExpandedH = shouldExpandHeight(container)
+
         if let oldChild = currentChild {
             DestroyWindow(oldChild)
             currentChild = nil
@@ -446,7 +454,31 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
                 applyClipSiblingsRecursively(to: newChild)
             }
             syncExpandFlagsFromChild()
+
+            var childRect = RECT()
+            GetWindowRect(newChild, &childRect)
+            let childW = childRect.right - childRect.left
+            let childH = childRect.bottom - childRect.top
+
+            var containerRect = RECT()
+            GetWindowRect(container, &containerRect)
+            let curW = containerRect.right - containerRect.left
+            let curH = containerRect.bottom - containerRect.top
+
+            let newExpandedW = shouldExpandWidth(container)
+            let newExpandedH = shouldExpandHeight(container)
+            let targetW = newExpandedW ? max(curW, childW) : childW
+            let targetH = newExpandedH ? max(curH, childH) : childH
+            let flagsChanged = (oldExpandedW != newExpandedW) || (oldExpandedH != newExpandedH)
+            let sizeChanged = (childW > 0 || childH > 0) && (targetW != curW || targetH != curH)
+
+            if sizeChanged {
+                SetWindowPos(container, nil, 0, 0, targetW, targetH, UINT(SWP_NOZORDER | SWP_NOMOVE))
+            }
             layoutChild()
+            if sizeChanged || flagsChanged {
+                win32NotifyChildSizeChanged(container)
+            }
             captureRetainedDescriptorState()
         } else {
             retainedDescriptorRoot = nil
@@ -480,6 +512,91 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
         var rect = RECT()
         GetClientRect(container, &rect)
         SetWindowPos(child, nil, 0, 0, rect.right - rect.left, rect.bottom - rect.top, UINT(SWP_NOZORDER))
+        syncContainerRegionFromChild()
+    }
+
+    private func syncContainerRegionFromChild() {
+        guard let child = currentChild else {
+            if hasMirroredRegion {
+                SetWindowRgn(container, nil, true)
+                hasMirroredRegion = false
+            }
+            return
+        }
+
+        var containerRect = RECT()
+        GetClientRect(container, &containerRect)
+        let targetW = containerRect.right - containerRect.left
+        let targetH = containerRect.bottom - containerRect.top
+
+        var wrappers: [HWND] = []
+        var probe: HWND? = child
+        var sourceHwnd: HWND? = nil
+
+        for _ in 0..<4 {
+            guard let node = probe else { break }
+            if let testRgn = CreateRectRgn(0, 0, 0, 0) {
+                let rgnType = GetWindowRgn(node, testRgn)
+                DeleteObject(testRgn)
+                if rgnType != 0 {
+                    sourceHwnd = node
+                    break
+                }
+            }
+
+            let cls = getWindowClassName(node)
+            guard cls == "SwiftUIStack" || cls == "SwiftUIContainer" else { break }
+
+            // Only unwrap when there is exactly 1 child matching the container size.
+            guard let onlyChild = GetWindow(node, UINT(GW_CHILD)),
+                  GetWindow(onlyChild, UINT(GW_HWNDNEXT)) == nil else {
+                break
+            }
+            var childRect = RECT()
+            GetWindowRect(onlyChild, &childRect)
+            let cw = childRect.right - childRect.left
+            let ch = childRect.bottom - childRect.top
+            guard abs(cw - targetW) <= 2, abs(ch - targetH) <= 2 else { break }
+
+            wrappers.append(node)
+            probe = onlyChild
+        }
+
+        if let sourceHwnd {
+            for wrapper in wrappers {
+                if let copyRgn = CreateRectRgn(0, 0, 0, 0) {
+                    if GetWindowRgn(sourceHwnd, copyRgn) != 0 {
+                        if SetWindowRgn(wrapper, copyRgn, true) == 0 {
+                            DeleteObject(copyRgn)
+                        }
+                    } else {
+                        DeleteObject(copyRgn)
+                    }
+                }
+            }
+
+            if let containerRgn = CreateRectRgn(0, 0, 0, 0) {
+                if GetWindowRgn(sourceHwnd, containerRgn) != 0 {
+                    if SetWindowRgn(container, containerRgn, true) != 0 {
+                        hasMirroredRegion = true
+                    } else {
+                        DeleteObject(containerRgn)
+                    }
+                } else {
+                    DeleteObject(containerRgn)
+                }
+            }
+
+            if hasMirroredRegion,
+               let parent = GetParent(container),
+               let parentHost = findContainingViewHost(from: parent),
+               parentHost !== self {
+                parentHost.syncContainerRegionFromChild()
+            }
+        } else if hasMirroredRegion {
+            SetWindowRgn(container, nil, true)
+            hasMirroredRegion = false
+        }
     }
 
     func handleChildSizeChanged() {
@@ -533,7 +650,10 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
             return false
         }
 
-        let identified = winIdentifyDescriptorTree(buildDescriptorWithTracking())
+        let (described, canvasPayloads) = winDescribeCapturingCanvasPayloads {
+            buildDescriptorWithTracking()
+        }
+        let identified = winIdentifyDescriptorTree(described)
         let plan = winPlanDescriptorTree(old: retainedDescriptorRoot, new: identified)
         guard winCanApplyTextColorHostMutation(plan: plan) else {
             return false
@@ -544,7 +664,14 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
         guard winAllSlotsValid(action: action) else {
             return false
         }
-        let hookResult = winApplyHookMutation(action: action)
+        let canvasPayloadsByIdentity = winCanvasPayloadsByIdentity(
+            descriptorRoot: identified,
+            payloads: canvasPayloads
+        )
+        let hookResult = winApplyHookMutation(
+            action: action,
+            canvasPayloadsByIdentity: canvasPayloadsByIdentity
+        )
         guard winHookMutationSucceeded(hookResult) else {
             return false
         }

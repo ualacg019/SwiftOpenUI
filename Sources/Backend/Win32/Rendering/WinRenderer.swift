@@ -50,7 +50,7 @@ public func winRenderChildren<V: View>(_ view: V, in context: RenderContext) -> 
     if let multi = view as? WinMultiChildRenderable {
         return multi.winRenderChildren(in: context)
     }
-    if let multi = view as? MultiChildView {
+    if let multi = view as? any TransparentMultiChildView {
         return multi.children.compactMap { child in
             func render<C: View>(_ c: C) -> HWND? { winRenderView(c, in: context) }
             return render(child)
@@ -3680,6 +3680,7 @@ extension Toggle: WinRenderable {
         }
 
         guard let hwnd = hwnd else { return nil }
+        assignOwnedFont(createHFont(for: .body, hwnd: hwnd), to: hwnd)
 
         // Set initial check state from binding
         if isOn.wrappedValue {
@@ -4117,6 +4118,83 @@ extension Divider: WinDescribable {
 extension Spacer: WinDescribable {
     public func winDescribeNode() -> Win32DescriptorNode {
         Win32DescriptorNode(kind: .spacer, typeName: "Spacer")
+    }
+}
+
+extension Canvas: WinDescribable {
+    public func winDescribeNode() -> Win32DescriptorNode {
+        win32CollectCanvasPayload(
+            Win32CanvasPayload(
+                width: width,
+                height: height,
+                usesLayoutSize: usesLayoutSize,
+                drawHandler: drawHandler,
+                sizedDrawHandler: sizedDrawHandler
+            )
+        )
+        return Win32DescriptorNode(
+            kind: .canvas,
+            typeName: "Canvas",
+            props: .canvas(
+                Win32CanvasDescriptor(
+                    width: width,
+                    height: height,
+                    usesLayoutSize: usesLayoutSize
+                )
+            )
+        )
+    }
+}
+
+extension TapGestureView: WinDescribable {
+    public func winDescribeNode() -> Win32DescriptorNode {
+        Win32DescriptorNode(
+            kind: .composite,
+            typeName: "TapGestureView(\(count))",
+            children: [winDescribeView(content)]
+        )
+    }
+}
+
+extension CornerRadiusView: WinDescribable {
+    public func winDescribeNode() -> Win32DescriptorNode {
+        Win32DescriptorNode(
+            kind: .composite,
+            typeName: "CornerRadiusView(\(radius))",
+            children: [winDescribeView(content)]
+        )
+    }
+}
+
+extension OnAppearView: WinDescribable {
+    public func winDescribeNode() -> Win32DescriptorNode {
+        Win32DescriptorNode(
+            kind: .composite,
+            typeName: "OnAppearView",
+            children: [winDescribeView(content)]
+        )
+    }
+}
+
+extension OnDisappearView: WinDescribable {
+    public func winDescribeNode() -> Win32DescriptorNode {
+        Win32DescriptorNode(
+            kind: .composite,
+            typeName: "OnDisappearView",
+            children: [winDescribeView(content)]
+        )
+    }
+}
+
+extension AnyView: WinDescribable {
+    public func winDescribeNode() -> Win32DescriptorNode {
+        winDescribeAnyView(wrapped)
+    }
+}
+
+extension _ViewModifierContent: WinDescribable {
+    public func winDescribeNode() -> Win32DescriptorNode {
+        winDescribeAnyView(wrapped)
     }
 }
 
@@ -4907,24 +4985,39 @@ extension Link: WinRenderable {
 extension OnAppearView: WinRenderable {
     public func winCreateWidget(in context: RenderContext) -> HWND? {
         guard let hwnd = winRenderView(content, in: context) else { return nil }
-        // Fire onAppear after the view is rendered (deferred to next message loop cycle)
-        let appearAction = bindActionToCurrentEnvironment(action)
-        let root = findRootWindow(from: context.parent)
-        runOnMainThread(hwnd: root) { appearAction() }
+        // Fire onAppear only on initial mount, not when a hosting ViewHost rebuilds.
+        let isRebuild = Win32ViewHost.current?.isRebuilding ?? false
+        if !isRebuild {
+            let appearAction = bindActionToCurrentEnvironment(action)
+            let root = findRootWindow(from: context.parent)
+            runOnMainThread(hwnd: root) {
+                guard IsWindow(hwnd) else { return }
+                appearAction()
+            }
+        }
         return hwnd
+    }
+}
+
+private final class Win32DisappearBox {
+    let action: () -> Void
+    weak var host: Win32ViewHost?
+
+    init(action: @escaping () -> Void, host: Win32ViewHost?) {
+        self.action = action
+        self.host = host
     }
 }
 
 extension OnDisappearView: WinRenderable {
     public func winCreateWidget(in context: RenderContext) -> HWND? {
         guard let hwnd = winRenderView(content, in: context) else { return nil }
-        // Fires onDisappear when the root HWND is destroyed.
-        // Known limitation: for stateful content, this fires when the
-        // ViewHost container is destroyed, not on individual rebuilds.
-        // Full SwiftUI disappearance semantics would require tracking
-        // view identity across rebuilds, which our architecture doesn't support yet.
+        // Fires onDisappear when the view is unmounted or its host container is destroyed,
+        // suppressing the transient WM_NCDESTROY caused by a ViewHost rebuild.
         let disappearAction = bindActionToCurrentEnvironment(action)
-        let box = Unmanaged.passRetained(ClosureBox(disappearAction)).toOpaque()
+        let box = Unmanaged.passRetained(
+            Win32DisappearBox(action: disappearAction, host: Win32ViewHost.current)
+        ).toOpaque()
         SetWindowSubclass(hwnd, onDisappearProc, 90, DWORD_PTR(UInt(bitPattern: box)))
         return hwnd
     }
@@ -4932,11 +5025,13 @@ extension OnDisappearView: WinRenderable {
 
 private let onDisappearProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubclass, dwRefData) in
     if uMsg == UINT(WM_NCDESTROY), dwRefData != 0 {
-        let box = Unmanaged<ClosureBox>.fromOpaque(
+        let box = Unmanaged<Win32DisappearBox>.fromOpaque(
             UnsafeMutableRawPointer(bitPattern: UInt(dwRefData))!
         ).takeRetainedValue()
-        box.closure()
         RemoveWindowSubclass(hwnd, onDisappearProc, uIdSubclass)
+        if !(box.host?.isRebuilding ?? false) {
+            box.action()
+        }
     }
     return DefSubclassProc(hwnd, uMsg, wParam, lParam)
 }
@@ -5970,12 +6065,15 @@ extension Picker: WinRenderable {
         let displayedLabel = effectiveLabel
         if !displayedLabel.isEmpty {
             let labelW = measureText(displayedLabel, hwnd: context.parent).width
-            _ = displayedLabel.withCString(encodedAs: UTF16.self) { wstr in
+            let labelHwnd = displayedLabel.withCString(encodedAs: UTF16.self) { wstr in
                 win32_CreateChildWindow(
                     win32_WC_STATIC(), wstr, DWORD(SS_LEFTNOWORDWRAP | SS_NOTIFY | SS_NOPREFIX | SS_CENTERIMAGE),
                     0, 0, labelW + px(4, for: context.parent), m.rowH,
                     container, nil, context.hInstance
                 )
+            }
+            if let labelHwnd {
+                assignOwnedFont(createHFont(for: .body, hwnd: labelHwnd), to: labelHwnd)
             }
         }
 
@@ -6618,15 +6716,19 @@ extension DatePicker: WinRenderable {
             0, 0, px(250, for: context.parent), px(24, for: context.parent),
             context.parent, nil, context.hInstance, nil
         )!
+        winMakeDropdownContainerTransparent(container)
 
         let labelText = title
         let labelMeasured = measureText(labelText, hwnd: context.parent)
-        _ = labelText.withCString(encodedAs: UTF16.self) { wstr in
+        let labelHwnd = labelText.withCString(encodedAs: UTF16.self) { wstr in
             win32_CreateChildWindow(
                 win32_WC_STATIC(), wstr, DWORD(SS_LEFTNOWORDWRAP | SS_NOTIFY | SS_NOPREFIX),
                 0, px(2, for: context.parent), labelMeasured.width + px(4, for: context.parent), px(20, for: context.parent),
                 container, nil, context.hInstance
             )
+        }
+        if let labelHwnd {
+            assignOwnedFont(createHFont(for: .body, hwnd: labelHwnd), to: labelHwnd)
         }
 
         let dtpClass: [WCHAR] = Array("SysDateTimePick32".utf16) + [0]
@@ -8457,13 +8559,28 @@ private final class TranslucentScrimState {
 
 /// Walks up ancestor chain to find the nearest underlying sibling HWND in an enclosing ZStack.
 private func findUnderlyingZStackSibling(for hwnd: HWND) -> HWND? {
+    findUnderlyingZStackContext(for: hwnd)?.below
+}
+
+/// Returns the underlying ZStack sibling along with all visible siblings above it
+/// in that same ZStack so `PrintWindow(..., PW_RENDERFULLCONTENT)` can capture the
+/// unobstructed backdrop without the scrim or popup occluding it.
+private func findUnderlyingZStackContext(for hwnd: HWND) -> (below: HWND, siblingsAbove: [HWND])? {
     let root = findRootWindow(from: hwnd)
     var current: HWND? = hwnd
     while let node = current, node != root {
-        if let nextSibling = GetWindow(node, UINT(GW_HWNDNEXT)) {
-            if let parent = GetParent(node), hostedNodeKind(of: parent) == .zStack {
-                return nextSibling
+        if let nextSibling = GetWindow(node, UINT(GW_HWNDNEXT)),
+           let parent = GetParent(node),
+           hostedNodeKind(of: parent) == .zStack {
+            var above: [HWND] = []
+            var prev = GetWindow(nextSibling, UINT(GW_HWNDPREV))
+            while let p = prev {
+                if IsWindowVisible(p) {
+                    above.append(p)
+                }
+                prev = GetWindow(p, UINT(GW_HWNDPREV))
             }
+            return (below: nextSibling, siblingsAbove: above)
         }
         current = GetParent(node)
     }
@@ -8499,27 +8616,45 @@ private func buildScrimBitmap(hwnd: HWND, state: TranslucentScrimState, w: Int32
     }
 
     // 2. Capture underlying ZStack sibling if present and not re-entering
-    if !state.isCapturing, let belowHwnd = findUnderlyingZStackSibling(for: hwnd) {
+    if !state.isCapturing, let ctx = findUnderlyingZStackContext(for: hwnd) {
         state.isCapturing = true
         defer { state.isCapturing = false }
 
         var belowRect = RECT()
-        GetClientRect(belowHwnd, &belowRect)
+        GetClientRect(ctx.below, &belowRect)
         let bw = belowRect.right - belowRect.left
         let bh = belowRect.bottom - belowRect.top
 
         if bw > 0, bh > 0 {
             state.cachedBelowW = bw
             state.cachedBelowH = bh
+
+            let savedFocus = GetFocus()
+            for sibling in ctx.siblingsAbove {
+                ShowWindow(sibling, SW_HIDE)
+            }
+            defer {
+                for sibling in ctx.siblingsAbove.reversed() {
+                    ShowWindow(sibling, SW_SHOWNA)
+                    RedrawWindow(sibling, nil, nil, UINT(RDW_INVALIDATE | RDW_ALLCHILDREN))
+                }
+                if let savedFocus, IsWindow(savedFocus), GetFocus() != savedFocus {
+                    SetFocus(savedFocus)
+                }
+            }
+
+            RedrawWindow(ctx.below, nil, nil,
+                         UINT(RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN))
+
             let capDC = CreateCompatibleDC(screenDC)
             let capBmp = CreateCompatibleBitmap(screenDC, bw, bh)
             if let capDC, let capBmp {
                 let oldCapBmp = SelectObject(capDC, capBmp)
                 // PW_RENDERFULLCONTENT = 0x00000002 (captures D2D + GDI children)
-                let ok = PrintWindow(belowHwnd, capDC, UINT(0x00000002))
+                let ok = PrintWindow(ctx.below, capDC, UINT(0x00000002))
                 if ok {
                     var offsetPt = POINT(x: 0, y: 0)
-                    _ = MapWindowPoints(hwnd, belowHwnd, &offsetPt, 1)
+                    _ = MapWindowPoints(hwnd, ctx.below, &offsetPt, 1)
                     BitBlt(memDC, 0, 0, w, h, capDC, offsetPt.x, offsetPt.y, DWORD(SRCCOPY))
                 }
                 SelectObject(capDC, oldCapBmp)
@@ -8577,35 +8712,44 @@ private let translucentScrimProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, 
         return 0
 
     case UINT(WM_PAINT):
-        var ps = PAINTSTRUCT()
-        let hdc = BeginPaint(hwnd, &ps)
-        if let hdc, let hwnd {
-            var rect = RECT()
-            GetClientRect(hwnd, &rect)
-            let w = rect.right - rect.left
-            let h = rect.bottom - rect.top
-            if w > 0, h > 0 {
-                var needsRefresh = (state.cachedBitmap == nil || state.cachedW != w || state.cachedH != h)
-                if !needsRefresh, let belowHwnd = findUnderlyingZStackSibling(for: hwnd) {
-                    var br = RECT()
-                    GetClientRect(belowHwnd, &br)
-                    if (br.right - br.left) != state.cachedBelowW || (br.bottom - br.top) != state.cachedBelowH {
-                        needsRefresh = true
-                    }
-                }
-                if needsRefresh {
-                    state.invalidateCache()
-                    state.cachedBitmap = buildScrimBitmap(hwnd: hwnd, state: state, w: w, h: h)
-                    state.cachedW = w
-                    state.cachedH = h
-                }
-                if let bmp = state.cachedBitmap, let memDC = CreateCompatibleDC(hdc) {
-                    let oldBmp = SelectObject(memDC, bmp)
-                    BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, DWORD(SRCCOPY))
-                    SelectObject(memDC, oldBmp)
-                    DeleteDC(memDC)
+        guard let hwnd else { return 0 }
+        if state.isCapturing {
+            var ps = PAINTSTRUCT()
+            _ = BeginPaint(hwnd, &ps)
+            EndPaint(hwnd, &ps)
+            return 0
+        }
+
+        var rect = RECT()
+        GetClientRect(hwnd, &rect)
+        let w = rect.right - rect.left
+        let h = rect.bottom - rect.top
+        if w > 0, h > 0 {
+            var needsRefresh = (state.cachedBitmap == nil || state.cachedW != w || state.cachedH != h)
+            if !needsRefresh, let belowHwnd = findUnderlyingZStackSibling(for: hwnd) {
+                var br = RECT()
+                GetClientRect(belowHwnd, &br)
+                if (br.right - br.left) != state.cachedBelowW || (br.bottom - br.top) != state.cachedBelowH {
+                    needsRefresh = true
                 }
             }
+            if needsRefresh {
+                state.invalidateCache()
+                state.cachedBitmap = buildScrimBitmap(hwnd: hwnd, state: state, w: w, h: h)
+                state.cachedW = w
+                state.cachedH = h
+            }
+        }
+
+        var ps = PAINTSTRUCT()
+        let hdc = BeginPaint(hwnd, &ps)
+        if let hdc, w > 0, h > 0,
+           let bmp = state.cachedBitmap,
+           let memDC = CreateCompatibleDC(hdc) {
+            let oldBmp = SelectObject(memDC, bmp)
+            BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, DWORD(SRCCOPY))
+            SelectObject(memDC, oldBmp)
+            DeleteDC(memDC)
         }
         EndPaint(hwnd, &ps)
         return 0
@@ -8902,7 +9046,75 @@ extension LineLimitView: WinRenderable {
         }
 
         SetWindowPos(label, nil, pt.x, pt.y, labelW, wrappedH, UINT(SWP_NOZORDER))
+        let state = LineLimitWrapState(lineLimit: lineLimit)
+        let statePtr = Unmanaged.passRetained(state).toOpaque()
+        if !SetWindowSubclass(label, lineLimitWrapProc, 79, DWORD_PTR(UInt(bitPattern: statePtr))) {
+            Unmanaged<LineLimitWrapState>.fromOpaque(statePtr).release()
+        }
     }
+}
+
+private final class LineLimitWrapState {
+    let lineLimit: Int?
+    var isAdjustingHeight = false
+    init(lineLimit: Int?) { self.lineLimit = lineLimit }
+}
+
+private let lineLimitWrapProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubclass, dwRefData) in
+    let res = DefSubclassProc(hwnd, uMsg, wParam, lParam)
+    switch uMsg {
+    case UINT(WM_SIZE):
+        if dwRefData != 0, let hwnd {
+            let state = Unmanaged<LineLimitWrapState>.fromOpaque(
+                UnsafeMutableRawPointer(bitPattern: UInt(dwRefData))!
+            ).takeUnretainedValue()
+            guard !state.isAdjustingHeight else { break }
+            var r = RECT()
+            GetWindowRect(hwnd, &r)
+            let w = r.right - r.left
+            let curH = r.bottom - r.top
+            guard w > 4 else { break }
+
+            let textLen = GetWindowTextLengthW(hwnd) + 1
+            var textBuf: [WCHAR] = Array(repeating: 0, count: Int(textLen))
+            GetWindowTextW(hwnd, &textBuf, textLen)
+
+            let hdc = GetDC(hwnd)
+            defer { ReleaseDC(hwnd, hdc) }
+            let hfont = HFONT(bitPattern: UInt(bitPattern: Int(SendMessageW(hwnd, UINT(WM_GETFONT), 0, 0))))
+            let oldFont = hfont.map { SelectObject(hdc, $0) }
+            defer { if let oldFont { SelectObject(hdc, oldFont) } }
+
+            var measureRect = RECT(left: 0, top: 0, right: w, bottom: 10000)
+            DrawTextW(hdc, textBuf, -1, &measureRect, UINT(DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX))
+            var wrappedH = measureRect.bottom
+            if let limit = state.lineLimit, limit > 0 {
+                var singleLineRect = RECT(left: 0, top: 0, right: w, bottom: 10000)
+                DrawTextW(hdc, textBuf, -1, &singleLineRect, UINT(DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX))
+                if singleLineRect.bottom > 0 {
+                    wrappedH = min(wrappedH, singleLineRect.bottom * Int32(limit))
+                }
+            }
+            if wrappedH > 0, abs(wrappedH - curH) > 1 {
+                state.isAdjustingHeight = true
+                defer { state.isAdjustingHeight = false }
+                var pt = POINT(x: r.left, y: r.top)
+                ScreenToClient(GetParent(hwnd), &pt)
+                SetWindowPos(hwnd, nil, pt.x, pt.y, w, wrappedH, UINT(SWP_NOZORDER))
+                win32NotifyChildSizeChanged(hwnd)
+            }
+        }
+    case UINT(WM_NCDESTROY):
+        if dwRefData != 0 {
+            Unmanaged<LineLimitWrapState>.fromOpaque(
+                UnsafeMutableRawPointer(bitPattern: UInt(dwRefData))!
+            ).release()
+        }
+        RemoveWindowSubclass(hwnd, lineLimitWrapProc, uIdSubclass)
+    default:
+        break
+    }
+    return res
 }
 
 extension TruncationModeView: WinRenderable {
@@ -10265,8 +10477,8 @@ class D2DCanvasContext {
 
 /// Holds draw closure + D2D resources for the Canvas HWND.
 private class CanvasDrawState {
-    let drawHandler: (DrawingContext, Int, Int) -> Void
-    let sizedDrawHandler: ((DrawingContext, CGSize) -> Void)?
+    var drawHandler: (DrawingContext, Int, Int) -> Void
+    var sizedDrawHandler: ((DrawingContext, CGSize) -> Void)?
     var backgroundCache = InheritedBackgroundCache()
     var renderTarget: D2DRenderTarget?
     var brush: D2DBrush?
@@ -10345,7 +10557,11 @@ private let canvasPaintProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSu
                 d2d1_RenderTarget_SetTransform(rt, 1, 0, 0, 1, 0, 0)
                 Unmanaged<D2DCanvasContext>.fromOpaque(ctxPtr).release()
 
-                _ = d2d1_RenderTarget_EndDraw(rt)
+                let hr = d2d1_RenderTarget_EndDraw(rt)
+                if hr < 0 {
+                    state.cleanup()
+                    InvalidateRect(hwnd, nil, false)
+                }
             }
         }
 
@@ -10655,6 +10871,7 @@ extension Canvas: WinRenderable {
         )
 
         guard let hwnd = hwnd else { return nil }
+        markHostedNodeKind(hwnd, .canvas)
 
         let state = CanvasDrawState(drawHandler, sized: sizedDrawHandler)
         let statePtr = Unmanaged.passRetained(state).toOpaque()
@@ -10670,6 +10887,22 @@ extension Canvas: WinRenderable {
 
         return hwnd
     }
+}
+
+internal func win32UpdateCanvasState(
+    hwnd: HWND,
+    drawHandler: @escaping (DrawingContext, Int, Int) -> Void,
+    sizedDrawHandler: ((DrawingContext, CGSize) -> Void)?
+) -> Bool {
+    guard IsWindow(hwnd),
+          let ptr = GetPropW(hwnd, canvasStatePropName) else {
+        return false
+    }
+    let state = Unmanaged<CanvasDrawState>.fromOpaque(ptr).takeUnretainedValue()
+    state.drawHandler = drawHandler
+    state.sizedDrawHandler = sizedDrawHandler
+    InvalidateRect(hwnd, nil, false)
+    return true
 }
 
 /// Win32 D2D-backed DrawingContext extensions.

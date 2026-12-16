@@ -5415,6 +5415,424 @@ extension Win32RenderTests {
         XCTAssertGreaterThanOrEqual(rgnBox.right - rgnBox.left, 270)
         XCTAssertGreaterThanOrEqual(rgnBox.bottom - rgnBox.top, 170)
     }
+
+    // MARK: - Lifecycle, Rebuild Resizing, Canvas In-Place, & RunLoop
+
+    func testOnAppearDoesNotRefireOnHostRebuild() throws {
+        var appearCount = 0
+        var triggerTick: (() -> Void)?
+
+        struct AppearRebuildView: View {
+            @State private var tick = 0
+            let onAppearAction: () -> Void
+            let registerTrigger: (@escaping () -> Void) -> Void
+
+            var body: some View {
+                let _ = registerTrigger { tick += 1 }
+                return Text("Tick: \(tick)")
+                    .onAppear {
+                        onAppearAction()
+                    }
+            }
+        }
+
+        let ctx = testContext()
+        let root = try XCTUnwrap(winRenderView(
+            AppearRebuildView(
+                onAppearAction: { appearCount += 1 },
+                registerTrigger: { triggerTick = $0 }
+            ),
+            in: ctx
+        ))
+        let host = try XCTUnwrap(viewHost(for: root))
+
+        var msg = MSG()
+        while PeekMessageW(&msg, nil, 0, 0, UINT(PM_REMOVE)) {
+            if msg.message == WM_SWIFTUI_INVOKE {
+                dispatchInvoke(lParam: msg.lParam)
+            } else {
+                TranslateMessage(&msg)
+                DispatchMessageW(&msg)
+            }
+        }
+        XCTAssertEqual(appearCount, 1, "onAppear should fire once on initial mount")
+
+        triggerTick?()
+        host.rebuild()
+        while PeekMessageW(&msg, nil, 0, 0, UINT(PM_REMOVE)) {
+            if msg.message == WM_SWIFTUI_INVOKE {
+                dispatchInvoke(lParam: msg.lParam)
+            } else {
+                TranslateMessage(&msg)
+                DispatchMessageW(&msg)
+            }
+        }
+        XCTAssertEqual(appearCount, 1, "onAppear must not re-fire on ViewHost rebuild")
+    }
+
+    func testOnDisappearSuppressedOnRebuildAndFiresOnUnmount() throws {
+        var disappearCount = 0
+        var triggerChildTick: (() -> Void)?
+
+        struct ChildAnimView: View {
+            @State private var progress = 0.0
+            let onDisappearAction: () -> Void
+            let registerTick: (@escaping () -> Void) -> Void
+
+            var body: some View {
+                let _ = registerTick { progress += 0.25 }
+                return Text("P: \(Int(progress * 100))")
+                    .onDisappear {
+                        onDisappearAction()
+                    }
+            }
+        }
+
+        struct ParentHostView: View {
+            @State private var showChild = true
+            let onDisappearAction: () -> Void
+            let registerTick: (@escaping () -> Void) -> Void
+            let registerToggle: (@escaping (Bool) -> Void) -> Void
+
+            var body: some View {
+                let _ = registerToggle { showChild = $0 }
+                if showChild {
+                    ChildAnimView(onDisappearAction: onDisappearAction, registerTick: registerTick)
+                } else {
+                    Text("Done")
+                }
+            }
+        }
+
+        var setShowChild: ((Bool) -> Void)?
+        let ctx = testContext()
+        let parentRoot = try XCTUnwrap(winRenderView(
+            ParentHostView(
+                onDisappearAction: { disappearCount += 1 },
+                registerTick: { triggerChildTick = $0 },
+                registerToggle: { setShowChild = $0 }
+            ),
+            in: ctx
+        ))
+        let parentHost = try XCTUnwrap(viewHost(for: parentRoot))
+        let childHost = try XCTUnwrap(findFirstViewHost(in: parentRoot, excluding: parentRoot))
+
+        triggerChildTick?()
+        childHost.rebuild()
+        triggerChildTick?()
+        childHost.rebuild()
+        XCTAssertEqual(disappearCount, 0, "onDisappear must not fire during child ViewHost rebuilds")
+
+        setShowChild?(false)
+        parentHost.rebuild()
+        XCTAssertEqual(disappearCount, 1, "onDisappear should fire once when child is unmounted")
+    }
+
+    func testViewHostRebuildUpdatesContainerSizeAndRelayoutsZStack() throws {
+        var setExpanded: ((Bool) -> Void)?
+
+        struct ExpandingPopupView: View {
+            @State private var expanded = false
+            let registerToggle: (@escaping (Bool) -> Void) -> Void
+
+            var body: some View {
+                let _ = registerToggle { expanded = $0 }
+                if expanded {
+                    Color.blue.frame(width: 400, height: 300)
+                } else {
+                    Color.red.frame(width: 200, height: 150)
+                }
+            }
+        }
+
+        let ctx = testContext()
+        let zstack = try XCTUnwrap(winRenderView(
+            ZStack(alignment: .center) {
+                Color.white.frame(width: 600, height: 500)
+                ExpandingPopupView { setExpanded = $0 }
+            },
+            in: ctx
+        ))
+
+        let host = try XCTUnwrap(findFirstViewHost(in: zstack, excluding: zstack))
+        let scale = dpiScaleFactor(for: testWindow)
+
+        var r1 = RECT()
+        GetWindowRect(host.container, &r1)
+        XCTAssertEqual(Double(r1.right - r1.left), 200.0 * scale, accuracy: 2.0)
+        XCTAssertEqual(Double(r1.bottom - r1.top), 150.0 * scale, accuracy: 2.0)
+
+        setExpanded?(true)
+        host.rebuild()
+
+        var r2 = RECT()
+        GetWindowRect(host.container, &r2)
+        XCTAssertEqual(Double(r2.right - r2.left), 400.0 * scale, accuracy: 2.0,
+                       "Container width should expand to new child size after rebuild")
+        XCTAssertEqual(Double(r2.bottom - r2.top), 300.0 * scale, accuracy: 2.0,
+                       "Container height should expand to new child size after rebuild")
+
+        var zr = RECT()
+        GetWindowRect(zstack, &zr)
+        let centerX = (r2.left + r2.right) / 2
+        let zCenterX = (zr.left + zr.right) / 2
+        XCTAssertLessThanOrEqual(abs(centerX - zCenterX), 2,
+                                 "Parent ZStack should re-center resized child container")
+    }
+
+    func testCanvasInPlaceUpdatePreservesHWND() throws {
+        var triggerTick: (() -> Void)?
+        var disappearCount = 0
+
+        struct AnimatedCanvasView: View {
+            @State private var progress = 0.0
+            let registerTick: (@escaping () -> Void) -> Void
+            let onDisappearAction: () -> Void
+
+            var body: some View {
+                let _ = registerTick { progress += 0.5 }
+                return VStack(spacing: 8) {
+                    Canvas(width: 200, height: 120) { ctx, w, h in
+                        ctx.setColor(r: progress, g: 0.2, b: 0.8)
+                        ctx.rectangle(x: 0, y: 0, width: Double(w), height: Double(h))
+                        ctx.fill()
+                    }
+                    .onTapGesture {}
+                    Text("Anim")
+                }
+                .padding(8)
+                .background(Color.white)
+                .cornerRadius(8)
+                .onAppear {}
+                .onDisappear {
+                    onDisappearAction()
+                }
+            }
+        }
+
+        let ctx = testContext()
+        let root = try XCTUnwrap(winRenderView(
+            AnimatedCanvasView(
+                registerTick: { triggerTick = $0 },
+                onDisappearAction: { disappearCount += 1 }
+            ),
+            in: ctx
+        ))
+        let host = try XCTUnwrap(viewHost(for: root))
+
+        let canvasBefore = try XCTUnwrap(findWindowByClass(in: root, className: "SwiftUID2DSurface"))
+        XCTAssertEqual(hostedNodeKind(of: canvasBefore), .canvas)
+
+        triggerTick?()
+        host.rebuild()
+
+        let canvasAfter = try XCTUnwrap(findWindowByClass(in: root, className: "SwiftUID2DSurface"))
+        XCTAssertEqual(canvasBefore, canvasAfter,
+                       "Canvas HWND should be updated in place rather than destroyed/recreated")
+        XCTAssertEqual(disappearCount, 0)
+    }
+
+    func testWin32RunLoopPumpFiresTimerWithoutCommonModeError() {
+        var fired = false
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.01, repeats: false) { _ in
+            fired = true
+        }
+        defer { timer.invalidate() }
+
+        let deadline = Date().addingTimeInterval(0.5)
+        while !fired && Date() < deadline {
+            win32PumpFoundationRunLoopOnce()
+            let waitMs = win32ComputeRunLoopWaitMs()
+            XCTAssertLessThanOrEqual(waitMs, 16)
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        XCTAssertTrue(fired, "Scheduled Foundation Timer should fire via win32PumpFoundationRunLoopOnce")
+    }
+
+    func testCanvasInPlaceUpdateWithViewModifierPreservesHWND() throws {
+        struct CaptionMod: ViewModifier {
+            func body(content: Content) -> some View {
+                content
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+
+        var triggerTick: (() -> Void)?
+
+        struct ModifiedCanvasView: View {
+            @State private var progress = 0.0
+            let registerTick: (@escaping () -> Void) -> Void
+
+            var body: some View {
+                let _ = registerTick { progress += 0.5 }
+                return VStack(spacing: 8) {
+                    Canvas(width: 200, height: 120) { ctx, w, h in
+                        ctx.setColor(r: progress, g: 0.4, b: 0.6)
+                        ctx.rectangle(x: 0, y: 0, width: Double(w), height: Double(h))
+                        ctx.fill()
+                    }
+                    Text("Sub")
+                        .modifier(CaptionMod())
+                }
+                .padding(8)
+                .background(Color.white)
+                .cornerRadius(8)
+            }
+        }
+
+        let ctx = testContext()
+        let root = try XCTUnwrap(winRenderView(
+            ModifiedCanvasView(registerTick: { triggerTick = $0 }),
+            in: ctx
+        ))
+        let host = try XCTUnwrap(viewHost(for: root))
+
+        let canvasBefore = try XCTUnwrap(findWindowByClass(in: root, className: "SwiftUID2DSurface"))
+        triggerTick?()
+        host.rebuild()
+        let canvasAfter = try XCTUnwrap(findWindowByClass(in: root, className: "SwiftUID2DSurface"))
+
+        XCTAssertEqual(canvasBefore, canvasAfter,
+                       "Canvas HWND must remain identical when sibling uses ViewModifier/AnyView")
+    }
+
+    func testVStackContainingSingleHStackPreservesHorizontalLayout() throws {
+        let view = VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Text("Left")
+                Button("Right") {}
+            }
+        }
+
+        let ctx = testContext()
+        let root = try XCTUnwrap(winRenderView(view, in: ctx))
+
+        let leftHwnd = try XCTUnwrap(findWindowByClass(in: root, className: "Static"))
+        let rightHwnd = try XCTUnwrap(findWindowByClass(in: root, className: "SwiftUID2DSurface"))
+
+        var leftRect = RECT()
+        var rightRect = RECT()
+        GetWindowRect(leftHwnd, &leftRect)
+        GetWindowRect(rightHwnd, &rightRect)
+
+        XCTAssertGreaterThan(rightRect.left, leftRect.left,
+                             "HStack inside VStack must lay out children horizontally, not stack vertically")
+    }
+
+    func testViewHostMirrorsChildCornerRadiusRegion() throws {
+        struct RoundedHostedView: View {
+            @State private var flag = false
+            var body: some View {
+                VStack {
+                    Text(flag ? "B" : "A")
+                }
+                .frame(width: 120, height: 80)
+                .background(Color.red)
+                .cornerRadius(12)
+            }
+        }
+
+        let ctx = testContext()
+        let root = try XCTUnwrap(winRenderView(RoundedHostedView(), in: ctx))
+        guard let rgn = CreateRectRgn(0, 0, 0, 0) else {
+            XCTFail("CreateRectRgn failed")
+            return
+        }
+        defer { DeleteObject(rgn) }
+
+        let regionType = GetWindowRgn(root, rgn)
+        XCTAssertNotEqual(regionType, 0,
+                          "Win32ViewHost container should mirror its child's rounded window region")
+    }
+
+    func testToggleAndDatePickerAssignGuiFont() throws {
+        let ctx = testContext()
+        let toggleHwnd = try XCTUnwrap(winRenderView(
+            Toggle("Mostrar fechas", isOn: .constant(true)),
+            in: ctx
+        ))
+        let toggleFont = SendMessageW(toggleHwnd, UINT(WM_GETFONT), 0, 0)
+        XCTAssertNotEqual(toggleFont, 0, "Toggle should have an explicit GUI font assigned")
+
+        let pickerHwnd = try XCTUnwrap(winRenderView(
+            DatePicker("Vence", selection: .constant(Date())),
+            in: ctx
+        ))
+        let pickerLabelHwnd = try XCTUnwrap(findWindowByClass(in: pickerHwnd, className: "Static"))
+        let pickerFont = SendMessageW(pickerLabelHwnd, UINT(WM_GETFONT), 0, 0)
+        XCTAssertNotEqual(pickerFont, 0, "DatePicker label Static should have an explicit GUI font assigned")
+    }
+
+    func testTranslucentScrimCompositesUnderlyingZStackContent() throws {
+        let win = CreateWindowExW(
+            0,
+            win32_WC_STATIC(),
+            nil,
+            DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+            -2400, -2400, 200, 120,
+            nil, nil, GetModuleHandleW(nil), nil
+        )!
+        defer { DestroyWindow(win) }
+        ShowWindow(win, SW_SHOWNA)
+
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let view = ZStack(alignment: .center) {
+            HStack(spacing: 0) {
+                Color.green.frame(width: 100, height: 120)
+                Color.blue.frame(width: 100, height: 120)
+            }
+            ZStack(alignment: .center) {
+                VStack(spacing: 0) {
+                    Color.black
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .opacity(0.45)
+
+                Color.white.frame(width: 40, height: 40)
+            }
+            .frame(width: 200, height: 120)
+        }
+        .frame(width: 200, height: 120)
+
+        let root = try XCTUnwrap(winRenderView(view, in: ctx))
+        SetWindowPos(root, nil, 0, 0, 200, 120, UINT(SWP_NOZORDER))
+
+        var msg = MSG()
+        let deadline = Date().addingTimeInterval(0.25)
+        while Date() < deadline {
+            while PeekMessageW(&msg, nil, 0, 0, UINT(PM_REMOVE)) {
+                TranslateMessage(&msg)
+                DispatchMessageW(&msg)
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+
+        RedrawWindow(win, nil, nil, UINT(RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN))
+
+        let screenDC = GetDC(nil)!
+        defer { ReleaseDC(nil, screenDC) }
+        let memDC = CreateCompatibleDC(screenDC)!
+        defer { DeleteDC(memDC) }
+        let bmp = CreateCompatibleBitmap(screenDC, 200, 120)!
+        defer { DeleteObject(bmp) }
+        let oldBmp = SelectObject(memDC, bmp)
+        defer { SelectObject(memDC, oldBmp) }
+
+        XCTAssertTrue(PrintWindow(win, memDC, UINT(0x00000002)))
+
+        // Sample left scrim region (x=25, y=60 -> over green) vs right scrim region (x=175, y=60 -> over blue)
+        let leftPixel = GetPixel(memDC, 25, 60)
+        let rightPixel = GetPixel(memDC, 175, 60)
+        XCTAssertNotEqual(leftPixel, rightPixel,
+                          "Translucent scrim should composite underlying ZStack colors rather than painting a uniform fill")
+        let leftG = Int(win32_GetGValue(leftPixel))
+        let leftB = Int(win32_GetBValue(leftPixel))
+        let rightG = Int(win32_GetGValue(rightPixel))
+        let rightB = Int(win32_GetBValue(rightPixel))
+        XCTAssertGreaterThan(leftG, leftB, "Left scrim pixel should retain green tint from underlying view")
+        XCTAssertGreaterThan(rightB, rightG, "Right scrim pixel should retain blue tint from underlying view")
+    }
 }
 
 @Observable

@@ -33,7 +33,7 @@ public struct VStack<Content: View>: View, MultiChildView, PrimitiveView {
     public var body: Never { fatalError("VStack is a primitive view") }
 
     public var children: [any View] {
-        if let multi = content as? MultiChildView {
+        if let multi = content as? any TransparentMultiChildView {
             return multi.children
         }
         return [content]
@@ -62,7 +62,7 @@ public struct HStack<Content: View>: View, MultiChildView, PrimitiveView {
     public var body: Never { fatalError("HStack is a primitive view") }
 
     public var children: [any View] {
-        if let multi = content as? MultiChildView {
+        if let multi = content as? any TransparentMultiChildView {
             return multi.children
         }
         return [content]
@@ -87,7 +87,7 @@ public struct ZStack<Content: View>: View, MultiChildView, PrimitiveView {
     public var body: Never { fatalError("ZStack is a primitive view") }
 
     public var children: [any View] {
-        if let multi = content as? MultiChildView {
+        if let multi = content as? any TransparentMultiChildView {
             return multi.children
         }
         return [content]
