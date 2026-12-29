@@ -2000,22 +2000,11 @@ extension VStack: WinRenderable {
         let infoPtr = Unmanaged.passRetained(info).toOpaque()
         win32_SetWindowLongPtrW(container, GWLP_USERDATA, LONG_PTR(Int(bitPattern: infoPtr)))
         SetWindowSubclass(container, stackLayoutProc, 1, DWORD_PTR(UInt(bitPattern: infoPtr)))
-        if !flexibleIndices.isEmpty {
-            markExpandHeight(container)
-        }
+        applyStackExpandFlags(container: container, info: info)
 
         // Use shared layout only when no children need flex expansion
         // (matches GTK4 eligibility: no Spacers AND no expanding widgets)
         let hasExpandingChild = childHwnds.contains { shouldExpandWidth($0) || shouldExpandHeight($0) }
-
-        // Propagate expansion from children: if any child wants to expand
-        // in either axis, the VStack container should too.
-        if childHwnds.contains(where: { shouldExpandHeight($0) }) {
-            markExpandHeight(container)
-        }
-        if childHwnds.contains(where: { shouldExpandWidth($0) }) {
-            markExpandWidth(container)
-        }
 
         if flexibleIndices.isEmpty && !hasExpandingChild {
             let childSizes = info.naturalSizes.map { ViewSize(width: Double($0.width), height: Double($0.height)) }
@@ -2093,18 +2082,7 @@ extension HStack: WinRenderable {
         let infoPtr = Unmanaged.passRetained(info).toOpaque()
         win32_SetWindowLongPtrW(container, GWLP_USERDATA, LONG_PTR(Int(bitPattern: infoPtr)))
         SetWindowSubclass(container, stackLayoutProc, 1, DWORD_PTR(UInt(bitPattern: infoPtr)))
-        if !flexibleIndices.isEmpty {
-            markExpandWidth(container)
-        }
-
-        // Propagate expansion from children: if any child wants to expand
-        // in either axis, the HStack container should too.
-        if childHwnds.contains(where: { shouldExpandWidth($0) }) {
-            markExpandWidth(container)
-        }
-        if childHwnds.contains(where: { shouldExpandHeight($0) }) {
-            markExpandHeight(container)
-        }
+        applyStackExpandFlags(container: container, info: info)
 
         // Use shared layout only when no children need flex expansion
         let hasExpandingChild = childHwnds.contains { shouldExpandWidth($0) || shouldExpandHeight($0) }
@@ -2213,10 +2191,12 @@ extension Group: WinRenderable {
         let info = StackLayoutInfo(direction: .vertical, spacing: 0, children: childHwnds, flexibleIndices: [])
         let infoPtr = Unmanaged.passRetained(info).toOpaque()
         SetWindowSubclass(container, stackLayoutProc, 1, DWORD_PTR(UInt(bitPattern: infoPtr)))
+        applyStackExpandFlags(container: container, info: info)
 
         let naturalSize = computeNaturalSize(info: info)
         SetWindowPos(container, nil, 0, 0, naturalSize.width, naturalSize.height,
                      UINT(SWP_NOZORDER | SWP_NOMOVE))
+        performVerticalLayout(container: container, info: info)
 
         return container
     }
@@ -2448,6 +2428,7 @@ let paddingLayoutProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubclass
             if targetW != curW || targetH != curH {
                 SetWindowPos(hwnd!, nil, 0, 0, targetW, targetH, UINT(SWP_NOZORDER | SWP_NOMOVE))
             }
+            clearExpandFlags(hwnd!)
             propagateExpandFlags(from: info.child, to: hwnd!)
             performPaddingLayout(container: hwnd!, info: info)
             win32NotifyChildSizeChanged(hwnd!)
@@ -2959,6 +2940,7 @@ let foregroundColorProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubcla
         if targetW != curW || targetH != curH {
             SetWindowPos(hwnd!, nil, 0, 0, targetW, targetH, UINT(SWP_NOZORDER | SWP_NOMOVE))
         }
+        clearExpandFlags(hwnd!)
         propagateExpandFlags(from: info.child, to: hwnd!)
         var clientRect = RECT()
         GetClientRect(hwnd, &clientRect)
@@ -3207,6 +3189,7 @@ let backgroundProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubclass, d
         if targetW != curW || targetH != curH {
             SetWindowPos(hwnd!, nil, 0, 0, targetW, targetH, UINT(SWP_NOZORDER | SWP_NOMOVE))
         }
+        clearExpandFlags(hwnd!)
         propagateExpandFlags(from: info.child, to: hwnd!)
         var clientRect = RECT()
         GetClientRect(hwnd, &clientRect)
@@ -3335,6 +3318,7 @@ let backgroundShapeProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubcla
         if targetW != curW || targetH != curH {
             SetWindowPos(hwnd!, nil, 0, 0, targetW, targetH, UINT(SWP_NOZORDER | SWP_NOMOVE))
         }
+        clearExpandFlags(hwnd!)
         propagateExpandFlags(from: info.content, to: hwnd!)
         var rect = RECT()
         GetClientRect(hwnd, &rect)

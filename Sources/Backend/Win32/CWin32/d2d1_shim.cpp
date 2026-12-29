@@ -58,8 +58,12 @@ HRESULT d2d1_Factory_CreateHwndRenderTarget(
     D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties();
     rtProps.dpiX = 96.0f;
     rtProps.dpiY = 96.0f;
+    // Present immediately instead of stalling EndDraw() on display VSYNC per
+    // child HWND. Under DWM, final window presentation is still vsynced, while
+    // multi-control rebuilds (buttons, shapes, dropdowns) finish in ~4 ms
+    // instead of N × 16.6 ms across multiple half-painted frames.
     D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties(
-        hwnd, D2D1::SizeU(width, height)
+        hwnd, D2D1::SizeU(width, height), D2D1_PRESENT_OPTIONS_IMMEDIATELY
     );
     return f->CreateHwndRenderTarget(
         rtProps, hwndProps,

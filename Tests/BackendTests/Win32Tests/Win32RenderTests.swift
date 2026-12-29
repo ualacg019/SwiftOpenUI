@@ -6210,6 +6210,191 @@ extension Win32RenderTests {
         XCTAssertLessThan(Int(win32_GetBValue(px)), 80,
                           "eraseWithInheritedBackground must not leave stale blue pixels behind")
     }
+
+    func testHStackWithFixedHeightSiblingsAndVerticalGutterDoesNotExpandHeight() throws {
+        var triggerRebuild: (() -> Void)?
+
+        struct SpreadPopupView: View {
+            @State private var tick = 0
+            let registerRebuild: (@escaping () -> Void) -> Void
+
+            var body: some View {
+                let _ = registerRebuild { tick += 1 }
+                Group {
+                    HStack(alignment: .top, spacing: 0) {
+                        Color.white.frame(width: 120, height: 200)
+                        VStack(spacing: 0) {
+                            Color.blue.frame(width: 8, height: 20)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(width: 10)
+                        .frame(maxHeight: .infinity)
+                        Color.white.frame(width: 120, height: 200)
+                    }
+                    .padding(8)
+                    .background(tick.isMultiple(of: 2) ? Color.red : Color.orange)
+                    .cornerRadius(12)
+                }
+            }
+        }
+
+        let ctx = testContext()
+        let zstack = try XCTUnwrap(winRenderView(
+            ZStack(alignment: .center) {
+                Color.gray.frame(width: 600, height: 500)
+                SpreadPopupView { triggerRebuild = $0 }
+            },
+            in: ctx
+        ))
+
+        let host = try XCTUnwrap(findFirstViewHost(in: zstack, excluding: zstack))
+        let scale = dpiScaleFactor(for: testWindow)
+
+        func assertSpreadGeometry(_ context: String) {
+            XCTAssertFalse(shouldExpandHeight(host.container),
+                           "HStack with fixed-height siblings and a narrow vertical gutter must not expand vertically (\(context))")
+            var r = RECT()
+            GetWindowRect(host.container, &r)
+            XCTAssertEqual(Double(r.bottom - r.top), 216.0 * scale, accuracy: 2.0,
+                           "Book spread height should remain wrapped around its pages (\(context))")
+            var zr = RECT()
+            GetWindowRect(zstack, &zr)
+            let centerY = (r.top + r.bottom) / 2
+            let zCenterY = (zr.top + zr.bottom) / 2
+            XCTAssertLessThanOrEqual(abs(centerY - zCenterY), 2,
+                                     "Book spread should stay vertically centered in ZStack (\(context))")
+        }
+
+        assertSpreadGeometry("initial")
+        triggerRebuild?()
+        host.rebuild()
+        assertSpreadGeometry("after rebuild")
+    }
+
+    func testViewHostMirroredRegionUpdatesWhenChildResizes() throws {
+        var setExpanded: ((Bool) -> Void)?
+
+        struct ResizingRoundedCardView: View {
+            @State private var expanded = false
+            let registerToggle: (@escaping (Bool) -> Void) -> Void
+
+            var body: some View {
+                let _ = registerToggle { expanded = $0 }
+                Group {
+                    VStack {
+                        Text("Hi")
+                    }
+                    .frame(width: expanded ? 320 : 160, height: expanded ? 220 : 100)
+                    .background(Color.red)
+                    .cornerRadius(12)
+                }
+            }
+        }
+
+        let ctx = testContext()
+        let zstack = try XCTUnwrap(winRenderView(
+            ZStack(alignment: .center) {
+                Color.white.frame(width: 600, height: 500)
+                ResizingRoundedCardView { setExpanded = $0 }
+            },
+            in: ctx
+        ))
+
+        let host = try XCTUnwrap(findFirstViewHost(in: zstack, excluding: zstack))
+        let scale = dpiScaleFactor(for: testWindow)
+
+        guard let rgn1 = CreateRectRgn(0, 0, 0, 0) else {
+            XCTFail("CreateRectRgn failed")
+            return
+        }
+        defer { DeleteObject(rgn1) }
+        XCTAssertNotEqual(GetWindowRgn(host.container, rgn1), 0)
+        var box1 = RECT()
+        _ = GetRgnBox(rgn1, &box1)
+        XCTAssertEqual(Double(box1.right - box1.left), 160.0 * scale, accuracy: 3.0)
+        XCTAssertEqual(Double(box1.bottom - box1.top), 100.0 * scale, accuracy: 3.0)
+
+        setExpanded?(true)
+        host.rebuild()
+
+        guard let rgn2 = CreateRectRgn(0, 0, 0, 0) else {
+            XCTFail("CreateRectRgn failed")
+            return
+        }
+        defer { DeleteObject(rgn2) }
+        XCTAssertNotEqual(GetWindowRgn(host.container, rgn2), 0)
+        var box2 = RECT()
+        _ = GetRgnBox(rgn2, &box2)
+        XCTAssertEqual(Double(box2.right - box2.left), 320.0 * scale, accuracy: 3.0,
+                       "Mirrored corner-radius region width should grow with child")
+        XCTAssertEqual(Double(box2.bottom - box2.top), 220.0 * scale, accuracy: 3.0,
+                       "Mirrored corner-radius region height should grow with child")
+    }
+
+    func testViewHostRebuildRepaintsParentWhenContainerShrinks() throws {
+        var shrink: (() -> Void)?
+
+        struct ShrinkingCardView: View {
+            @State private var isSmall = false
+            let registerShrink: (@escaping () -> Void) -> Void
+
+            var body: some View {
+                let _ = registerShrink { isSmall = true }
+                if isSmall {
+                    Color.blue.frame(width: 100, height: 80)
+                } else {
+                    Color.red.frame(width: 220, height: 180)
+                }
+            }
+        }
+
+        let win = CreateWindowExW(
+            0,
+            win32_WC_STATIC(),
+            nil,
+            DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+            -2400, -2400, 320, 240,
+            nil, nil, GetModuleHandleW(nil), nil
+        )!
+        defer { DestroyWindow(win) }
+
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let zstack = try XCTUnwrap(winRenderView(
+            ZStack(alignment: .center) {
+                Color.green.frame(width: 320, height: 240)
+                ShrinkingCardView { shrink = $0 }
+            },
+            in: ctx
+        ))
+        SetWindowPos(zstack, nil, 0, 0, 320, 240, UINT(SWP_NOZORDER))
+        ShowWindow(win, SW_SHOWNOACTIVATE)
+        UpdateWindow(win)
+
+        let host = try XCTUnwrap(findFirstViewHost(in: zstack, excluding: zstack))
+        shrink?()
+        host.rebuild()
+
+        guard let captured = win32CaptureSubtreeToDIB(
+            below: zstack,
+            relativeTo: zstack,
+            width: 320,
+            height: 240,
+            fallbackBG: (r: 1, g: 1, b: 1)
+        ) else {
+            XCTFail("win32CaptureSubtreeToDIB failed")
+            return
+        }
+        defer { DeleteObject(captured.bitmap) }
+
+        let pixels = captured.pixels.assumingMemoryBound(to: UInt8.self)
+        let idx = (50 * 320 + 80) * 4 // inside old 220x180 rect, outside new 100x80 rect
+        let b = Int(pixels[idx + 0])
+        let g = Int(pixels[idx + 1])
+        let r = Int(pixels[idx + 2])
+        XCTAssertGreaterThan(g, 160, "Uncovered parent area should repaint to green after shrink")
+        XCTAssertLessThan(r, 80, "Old red card pixels must not remain after shrink")
+        XCTAssertLessThan(b, 80, "Uncovered pixel should not be blue")
+    }
 }
 
 private struct LiveDragCanvasTestView: View {

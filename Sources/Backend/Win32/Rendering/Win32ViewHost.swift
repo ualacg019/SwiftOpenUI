@@ -36,6 +36,15 @@ func win32CollectingStatefulBuilds<T>(_ body: () -> T) -> (T, [() -> Void]) {
     return (result, builds)
 }
 
+private let mirroredRegionPropName: UnsafePointer<WCHAR> = {
+    "SwiftUIMirroredRegion".withCString(encodedAs: UTF16.self) { ptr in
+        let len = wcslen(ptr) + 1
+        let buf = UnsafeMutablePointer<WCHAR>.allocate(capacity: len)
+        buf.initialize(from: ptr, count: len)
+        return UnsafePointer(buf)
+    }
+}()
+
 /// Hosts a stateful view's Win32 HWND subtree. The container HWND
 /// is stable across re-renders; only its children are replaced.
 ///
@@ -415,6 +424,22 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
         lock.unlock()
 
         invalidateInheritedBackgrounds()
+
+        let parentHwnd = GetParent(container)
+        var oldRectInParent = RECT()
+        var hasOldRect = false
+        if let parentHwnd {
+            var screenRect = RECT()
+            if GetWindowRect(container, &screenRect) {
+                oldRectInParent = screenRect
+                withUnsafeMutableBytes(of: &oldRectInParent) { buf in
+                    _ = MapWindowPoints(nil, parentHwnd, buf.baseAddress!.assumingMemoryBound(to: POINT.self), 2)
+                }
+                hasOldRect = true
+            }
+        }
+        let oldHadRegion = hasMirroredRegion
+
         SendMessageW(container, UINT(WM_SETREDRAW), 0, 0)
 
         let inputState = saveInputState(in: container)
@@ -431,8 +456,40 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
             }
 
             SendMessageW(container, UINT(WM_SETREDRAW), 1, 0)
-            RedrawWindow(container, nil, nil,
-                         UINT(RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN))
+            var redrewParent = false
+            if let parentHwnd, hasOldRect {
+                var newScreenRect = RECT()
+                if GetWindowRect(container, &newScreenRect) {
+                    var newRectInParent = newScreenRect
+                    withUnsafeMutableBytes(of: &newRectInParent) { buf in
+                        _ = MapWindowPoints(nil, parentHwnd, buf.baseAddress!.assumingMemoryBound(to: POINT.self), 2)
+                    }
+                    let rectChanged =
+                        oldRectInParent.left != newRectInParent.left ||
+                        oldRectInParent.top != newRectInParent.top ||
+                        oldRectInParent.right != newRectInParent.right ||
+                        oldRectInParent.bottom != newRectInParent.bottom
+                    if rectChanged || oldHadRegion != hasMirroredRegion || currentChild == nil {
+                        var dirtyRect = RECT()
+                        UnionRect(&dirtyRect, &oldRectInParent, &newRectInParent)
+                        RedrawWindow(
+                            parentHwnd,
+                            &dirtyRect,
+                            nil,
+                            UINT(RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN)
+                        )
+                        redrewParent = true
+                    }
+                }
+            }
+            if !redrewParent {
+                RedrawWindow(
+                    container,
+                    nil,
+                    nil,
+                    UINT(RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN)
+                )
+            }
             win32NotifyBackdropChanged(from: container)
         }
 
@@ -492,6 +549,7 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
             }
             captureRetainedDescriptorState()
         } else {
+            syncContainerRegionFromChild()
             retainedDescriptorRoot = nil
             retainedExecutorRoot = nil
         }
@@ -546,7 +604,8 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
 
         for _ in 0..<4 {
             guard let node = probe else { break }
-            if let testRgn = CreateRectRgn(0, 0, 0, 0) {
+            if GetPropW(node, mirroredRegionPropName) == nil,
+               let testRgn = CreateRectRgn(0, 0, 0, 0) {
                 let rgnType = GetWindowRgn(node, testRgn)
                 DeleteObject(testRgn)
                 if rgnType != 0 {
@@ -577,7 +636,9 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
             for wrapper in wrappers {
                 if let copyRgn = CreateRectRgn(0, 0, 0, 0) {
                     if GetWindowRgn(sourceHwnd, copyRgn) != 0 {
-                        if SetWindowRgn(wrapper, copyRgn, true) == 0 {
+                        if SetWindowRgn(wrapper, copyRgn, true) != 0 {
+                            SetPropW(wrapper, mirroredRegionPropName, HANDLE(bitPattern: 1))
+                        } else {
                             DeleteObject(copyRgn)
                         }
                     } else {
@@ -604,9 +665,15 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
                parentHost !== self {
                 parentHost.syncContainerRegionFromChild()
             }
-        } else if hasMirroredRegion {
-            SetWindowRgn(container, nil, true)
-            hasMirroredRegion = false
+        } else {
+            for wrapper in wrappers where GetPropW(wrapper, mirroredRegionPropName) != nil {
+                SetWindowRgn(wrapper, nil, true)
+                RemovePropW(wrapper, mirroredRegionPropName)
+            }
+            if hasMirroredRegion {
+                SetWindowRgn(container, nil, true)
+                hasMirroredRegion = false
+            }
         }
     }
 

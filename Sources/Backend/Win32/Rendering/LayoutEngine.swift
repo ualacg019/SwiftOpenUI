@@ -628,6 +628,44 @@ func shouldExpandHeight(_ hwnd: HWND) -> Bool {
     GetPropW(hwnd, expandHeightPropName) != nil
 }
 
+/// Compute and apply expand flags for a VStack/HStack/Group container.
+/// Clears stale flags first so dynamic child rebuilds never leak old flags.
+func applyStackExpandFlags(container: HWND, info: StackLayoutInfo) {
+    clearExpandFlags(container)
+    switch info.direction {
+    case .vertical:
+        if !info.flexibleIndices.isEmpty || info.children.contains(where: { shouldExpandHeight($0) }) {
+            markExpandHeight(container)
+        }
+        if info.children.contains(where: { shouldExpandWidth($0) }) {
+            markExpandWidth(container)
+        }
+    case .horizontal:
+        if !info.flexibleIndices.isEmpty || info.children.contains(where: { shouldExpandWidth($0) }) {
+            markExpandWidth(container)
+        }
+        // A fixed-width vertical strip (vertical Divider or book gutter
+        // `.frame(width: 10).frame(maxHeight: .infinity)`) should stretch to
+        // match its siblings' height inside the HStack without inflating the
+        // HStack itself to fill an enclosing ZStack/window. Propagate
+        // expandHeight upward only if an expanding child also expands
+        // horizontally (a full pane) OR if no fixed-height non-spacer sibling
+        // anchors the HStack's height.
+        let hasFixedHeightAnchor = info.children.enumerated().contains { idx, child in
+            !info.flexibleIndices.contains(idx)
+                && !shouldExpandHeight(child)
+                && info.naturalSizes[idx].height > 0
+        }
+        let propagatesHeight = info.children.contains { child in
+            guard shouldExpandHeight(child) else { return false }
+            return shouldExpandWidth(child) || !hasFixedHeightAnchor
+        }
+        if propagatesHeight {
+            markExpandHeight(container)
+        }
+    }
+}
+
 /// Erase a wrapper/container HWND using the brush provided by its parent
 /// chain, falling back to the system window brush when no custom background
 /// is active. Walks past hollow brushes (`BS_NULL`, e.g. from a `ZStack`) so
@@ -791,12 +829,7 @@ let stackLayoutProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubclass, 
             if let child = HWND(bitPattern: Int(lParam)) {
                 info.refreshNaturalSize(for: child)
             }
-            if info.children.contains(where: { shouldExpandHeight($0) }) {
-                markExpandHeight(hwnd!)
-            }
-            if info.children.contains(where: { shouldExpandWidth($0) }) {
-                markExpandWidth(hwnd!)
-            }
+            applyStackExpandFlags(container: hwnd!, info: info)
             let natural = computeNaturalSize(info: info)
             var cur = RECT()
             GetWindowRect(hwnd!, &cur)
