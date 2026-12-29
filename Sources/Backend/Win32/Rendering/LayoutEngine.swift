@@ -675,6 +675,13 @@ func eraseWithInheritedBackground(hwnd: HWND, wParam: WPARAM) -> LRESULT {
     var rect = RECT()
     GetClientRect(hwnd, &rect)
 
+    if let hdc, !win32IsCompositingZStackBackdrop,
+       let below = findUnderlyingZStackSibling(for: hwnd, stopAtOpaqueBackground: true) {
+        SetPropW(hwnd, backdropConsumerPropName, HANDLE(bitPattern: 1))
+        win32CompositeUnderlyingZStack(hwnd: hwnd, hdc: hdc, below: below)
+        return 1
+    }
+
     var current = GetParent(hwnd)
     while let parent = current {
         let brushResult = SendMessageW(parent, UINT(WM_CTLCOLORSTATIC), wParam, LPARAM(Int(bitPattern: hwnd)))

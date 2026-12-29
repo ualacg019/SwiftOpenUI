@@ -6395,6 +6395,105 @@ extension Win32RenderTests {
         XCTAssertLessThan(r, 80, "Old red card pixels must not remain after shrink")
         XCTAssertLessThan(b, 80, "Uncovered pixel should not be blue")
     }
+
+    func testShadowViewRespectsChildCornerRadius() throws {
+        let win = CreateWindowExW(
+            0,
+            win32_WC_STATIC(),
+            nil,
+            DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+            -2400, -2400, 120, 120,
+            nil, nil, GetModuleHandleW(nil), nil
+        )!
+        defer { DestroyWindow(win) }
+        ShowWindow(win, SW_SHOWNA)
+
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let zstack = try XCTUnwrap(winRenderView(
+            ZStack(alignment: .center) {
+                Color.white.frame(width: 120, height: 120)
+                Color.blue.frame(width: 60, height: 60).cornerRadius(16).shadow(radius: 2, y: 1)
+            },
+            in: ctx
+        ))
+        SetWindowPos(zstack, nil, 0, 0, 120, 120, UINT(SWP_NOZORDER))
+        UpdateWindow(win)
+
+        guard let captured = win32CaptureSubtreeToDIB(
+            below: zstack,
+            relativeTo: zstack,
+            width: 120,
+            height: 120,
+            fallbackBG: (r: 1, g: 1, b: 1)
+        ) else {
+            XCTFail("win32CaptureSubtreeToDIB failed")
+            return
+        }
+        defer { DeleteObject(captured.bitmap) }
+
+        let pixels = captured.pixels.assumingMemoryBound(to: UInt8.self)
+        let idx = (31 * 120 + 31) * 4 // outer corner of 60x60 box, outside 16px rounded arc
+        let b = Int(pixels[idx + 0])
+        let g = Int(pixels[idx + 1])
+        let r = Int(pixels[idx + 2])
+        XCTAssertGreaterThan(r, 230, "Rounded shadow corner should remain white, not square gray (r=\(r), g=\(g), b=\(b))")
+        XCTAssertGreaterThan(g, 230, "Rounded shadow corner should remain white, not square gray (r=\(r), g=\(g), b=\(b))")
+        XCTAssertGreaterThan(b, 230, "Rounded shadow corner should remain white, not square gray (r=\(r), g=\(g), b=\(b))")
+    }
+
+    func testVStackAndTextOverTranslucentScrimCompositeDarkBackdrop() throws {
+        let win = CreateWindowExW(
+            0,
+            win32_WC_STATIC(),
+            nil,
+            DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+            -2400, -2400, 240, 140,
+            nil, nil, GetModuleHandleW(nil), nil
+        )!
+        defer { DestroyWindow(win) }
+        ShowWindow(win, SW_SHOWNA)
+
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let zstack = try XCTUnwrap(winRenderView(
+            ZStack(alignment: .center) {
+                Color.green.frame(width: 240, height: 140)
+                ZStack(alignment: .center) {
+                    VStack(spacing: 0) { Color.black }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .opacity(0.6)
+                    VStack(spacing: 8) {
+                        Text("Abriendo…")
+                            .foregroundColor(.white)
+                    }
+                    .frame(width: 180, height: 40)
+                }
+                .frame(width: 240, height: 140)
+            },
+            in: ctx
+        ))
+        SetWindowPos(zstack, nil, 0, 0, 240, 140, UINT(SWP_NOZORDER))
+        UpdateWindow(win)
+
+        guard let captured = win32CaptureSubtreeToDIB(
+            below: zstack,
+            relativeTo: zstack,
+            width: 240,
+            height: 140,
+            fallbackBG: (r: 1, g: 1, b: 1)
+        ) else {
+            XCTFail("win32CaptureSubtreeToDIB failed")
+            return
+        }
+        defer { DeleteObject(captured.bitmap) }
+
+        let pixels = captured.pixels.assumingMemoryBound(to: UInt8.self)
+        let idx = (70 * 240 + 50) * 4 // inside VStack margin over dark green scrim
+        let b = Int(pixels[idx + 0])
+        let g = Int(pixels[idx + 1])
+        let r = Int(pixels[idx + 2])
+        XCTAssertLessThan(r, 60, "VStack over scrim must not paint solid white (r=\(r), g=\(g), b=\(b))")
+        XCTAssertGreaterThan(g, r + 40, "VStack over scrim should show darkened green backdrop (r=\(r), g=\(g), b=\(b))")
+    }
 }
 
 private struct LiveDragCanvasTestView: View {

@@ -196,6 +196,7 @@ extension Text: WinRenderable {
 
         if let hwnd {
             markHostedNodeKind(hwnd, .text)
+            SetWindowSubclass(hwnd, staticBackdropProc, 49, 0)
             // Always assign a font: without WM_SETFONT a Static control draws
             // with the legacy bitmap System font (aliased, not the face we
             // measured with). Emoji text gets Segoe UI Emoji for color glyphs.
@@ -203,6 +204,54 @@ extension Text: WinRenderable {
         }
 
         return hwnd
+    }
+}
+
+private let staticBackdropProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubclass, dwRefData) in
+    switch uMsg {
+    case UINT(WM_ERASEBKGND):
+        if let hwnd, !win32IsCompositingZStackBackdrop,
+           findUnderlyingZStackSibling(for: hwnd, stopAtOpaqueBackground: true) != nil {
+            return 1
+        }
+        return DefSubclassProc(hwnd, uMsg, wParam, lParam)
+
+    case UINT(WM_PAINT):
+        if let hwnd, !win32IsCompositingZStackBackdrop,
+           let below = findUnderlyingZStackSibling(for: hwnd, stopAtOpaqueBackground: true) {
+            SetPropW(hwnd, backdropConsumerPropName, HANDLE(bitPattern: 1))
+            var ps = PAINTSTRUCT()
+            let hdc = BeginPaint(hwnd, &ps)
+            if let hdc {
+                var rect = RECT()
+                GetClientRect(hwnd, &rect)
+                let w = rect.right - rect.left
+                let h = rect.bottom - rect.top
+                if w > 0, h > 0,
+                   let memDC = CreateCompatibleDC(hdc),
+                   let memBmp = CreateCompatibleBitmap(hdc, w, h) {
+                    let oldBmp = SelectObject(memDC, memBmp)
+                    win32CompositeUnderlyingZStack(hwnd: hwnd, hdc: memDC, below: below)
+                    _ = DefSubclassProc(hwnd, UINT(WM_PRINTCLIENT),
+                                        WPARAM(UInt(bitPattern: memDC)), LPARAM(PRF_CLIENT))
+                    BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, DWORD(SRCCOPY))
+                    SelectObject(memDC, oldBmp)
+                    DeleteObject(memBmp)
+                    DeleteDC(memDC)
+                }
+            }
+            EndPaint(hwnd, &ps)
+            return 0
+        }
+        return DefSubclassProc(hwnd, uMsg, wParam, lParam)
+
+    case UINT(WM_NCDESTROY):
+        RemovePropW(hwnd, backdropConsumerPropName)
+        RemoveWindowSubclass(hwnd, staticBackdropProc, uIdSubclass)
+        return DefSubclassProc(hwnd, uMsg, wParam, lParam)
+
+    default:
+        return DefSubclassProc(hwnd, uMsg, wParam, lParam)
     }
 }
 
@@ -8302,6 +8351,7 @@ private func applyCornerRadiusRegion(hwnd: HWND, radius: CGFloat) {
     guard w > 0, h > 0 else { return }
     let rx = px(Double(radius), for: hwnd)
     let ry = rx
+    SetPropW(hwnd, cornerRadiusPropName, HANDLE(bitPattern: Int(max(1, rx))))
     let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, rx * 2, ry * 2)
     // SetWindowRgn takes ownership of the region — do not delete
     SetWindowRgn(hwnd, rgn, true)
@@ -8567,11 +8617,71 @@ private class ShadowInfo {
     }
 }
 
-/// Subclass proc that draws a shadow rectangle behind children.
+/// Returns the rounded corner radius in pixels for `hwnd`, unwrapping up to
+/// 2 single-child stack/container wrappers if needed.
+private func win32CornerRadiusPixels(of hwnd: HWND) -> Int32 {
+    var probe: HWND? = hwnd
+    for _ in 0..<3 {
+        guard let node = probe else { break }
+        if let raw = GetPropW(node, cornerRadiusPropName) {
+            let value = Int32(Int(bitPattern: raw))
+            if value > 0 { return value }
+        }
+        let cls = getWindowClassName(node)
+        guard cls == "SwiftUIStack" || cls == "SwiftUIContainer" else { break }
+        guard let onlyChild = GetWindow(node, UINT(GW_CHILD)),
+              GetWindow(onlyChild, UINT(GW_HWNDNEXT)) == nil else {
+            break
+        }
+        probe = onlyChild
+    }
+    return 0
+}
+
+private func paintShadowLayers(hwnd: HWND, hdc: HDC, info: ShadowInfo) {
+    var clientRect = RECT()
+    GetClientRect(hwnd, &clientRect)
+    let cw = clientRect.right - clientRect.left
+    let ch = clientRect.bottom - clientRect.top
+    guard cw > 0, ch > 0 else { return }
+
+    let (bgR, bgG, bgB) = info.backgroundCache.color(for: hwnd)
+    let cr = win32CornerRadiusPixels(of: info.childHwnd)
+    let pad = info.shadowOffset
+    let layers = max(1, info.radius)
+
+    D2DRenderer.shared.renderToDC(hdc, width: cw, height: ch) { rt, brush in
+        d2d1_RenderTarget_Clear(rt, bgR, bgG, bgB, 1.0)
+        for i in (0..<layers).reversed() {
+            let fraction = Float(layers - i) / Float(layers)
+            let layerAlpha = info.colorA * fraction * 0.45
+            let r = max(0, min(1, info.colorR * layerAlpha + bgR * (1 - layerAlpha)))
+            let g = max(0, min(1, info.colorG * layerAlpha + bgG * (1 - layerAlpha)))
+            let b = max(0, min(1, info.colorB * layerAlpha + bgB * (1 - layerAlpha)))
+            d2d1_SolidColorBrush_SetColor(brush, r, g, b, 1.0)
+
+            let expand = Float(i)
+            let left = Float(pad + info.offsetX) - expand
+            let top = Float(pad + info.offsetY) - expand
+            let right = Float(cw - pad + info.offsetX) + expand
+            let bottom = Float(ch - pad + info.offsetY) + expand
+            let w = max(0, right - left)
+            let h = max(0, bottom - top)
+            if cr > 0 {
+                let rad = Float(cr) + expand * 0.5
+                d2d1_RenderTarget_FillRoundedRectangle(rt, brush, left, top, w, h, rad, rad)
+            } else {
+                d2d1_RenderTarget_FillRectangle(rt, brush, left, top, w, h)
+            }
+        }
+    }
+}
+
+/// Subclass proc that draws an anti-aliased shadow behind children.
 private let shadowContainerProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubclass, dwRefData) in
     switch uMsg {
     case UINT(WM_ERASEBKGND):
-        return eraseWithInheritedBackground(hwnd: hwnd!, wParam: wParam)
+        return 1
 
     case UINT(WM_SIZE):
         if let hwnd, let ptr = GetPropW(hwnd, shadowInfoPropName) {
@@ -8589,51 +8699,23 @@ private let shadowContainerProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, u
         return 0
 
     case UINT(WM_PAINT):
-        // Shadow is drawn via GDI with alpha-blended color approximation.
-        // A real gaussian blur would need D2D effects (ID2D1Effect).
-        // We simulate softness by drawing multiple offset rects with
-        // decreasing opacity mapped to lighter colors.
         var ps = PAINTSTRUCT()
         let hdc = BeginPaint(hwnd, &ps)
-
-        let ptr = GetPropW(hwnd, shadowInfoPropName)
-        if let ptr = ptr, let hwnd = hwnd {
+        if let hdc, let hwnd, let ptr = GetPropW(hwnd, shadowInfoPropName) {
             let info = Unmanaged<ShadowInfo>.fromOpaque(ptr).takeUnretainedValue()
-
-            var clientRect = RECT()
-            GetClientRect(hwnd, &clientRect)
-
-            // Blend shadow against the inherited parent background rather than COLOR_WINDOW
-            let (bgR, bgG, bgB) = info.backgroundCache.color(for: hwnd)
-
-            let shadowPad = info.radius
-            let layers = max(1, shadowPad)
-
-            // Draw shadow layers from outermost (lightest) to innermost (darkest)
-            for i in (0..<layers).reversed() {
-                let fraction = Float(i + 1) / Float(layers)
-                let layerAlpha = info.colorA * fraction * 0.5
-                // Blend shadow color with actual background color
-                let r = UInt8(max(0, min(255, (info.colorR * layerAlpha + bgR * (1 - layerAlpha)) * 255)))
-                let g = UInt8(max(0, min(255, (info.colorG * layerAlpha + bgG * (1 - layerAlpha)) * 255)))
-                let b = UInt8(max(0, min(255, (info.colorB * layerAlpha + bgB * (1 - layerAlpha)) * 255)))
-
-                let expand = i
-                var shadowRect = RECT(
-                    left: shadowPad + info.offsetX - expand,
-                    top: shadowPad + info.offsetY - expand,
-                    right: clientRect.right - shadowPad + info.offsetX + expand,
-                    bottom: clientRect.bottom - shadowPad + info.offsetY + expand
-                )
-                let shadowBrush = CreateSolidBrush(win32_RGB(r, g, b))
-                FillRect(hdc, &shadowRect, shadowBrush)
-                DeleteObject(shadowBrush)
-            }
+            paintShadowLayers(hwnd: hwnd, hdc: hdc, info: info)
         }
-
         EndPaint(hwnd, &ps)
-        // Let children paint on top via DefSubclassProc
-        return DefSubclassProc(hwnd, uMsg, wParam, lParam)
+        return 0
+
+    case UINT(WM_PRINTCLIENT):
+        if let hwnd,
+           let hdc = HDC(bitPattern: Int(bitPattern: UInt(wParam))),
+           let ptr = GetPropW(hwnd, shadowInfoPropName) {
+            let info = Unmanaged<ShadowInfo>.fromOpaque(ptr).takeUnretainedValue()
+            paintShadowLayers(hwnd: hwnd, hdc: hdc, info: info)
+        }
+        return 0
 
     case UINT(WM_CTLCOLORSTATIC):
         let parentHwnd = GetParent(hwnd)
@@ -8791,7 +8873,7 @@ extension OpacityView: _Win32SolidColorExtractable {
 
 private(set) var win32BackdropGeneration: Int = 0
 
-private let backdropConsumerPropName: UnsafePointer<WCHAR> = {
+internal let backdropConsumerPropName: UnsafePointer<WCHAR> = {
     "SwiftUIBackdropConsumer".withCString(encodedAs: UTF16.self) { ptr in
         let len = wcslen(ptr) + 1
         let buf = UnsafeMutablePointer<WCHAR>.allocate(capacity: len)
@@ -8977,8 +9059,40 @@ private final class TranslucentScrimState {
 }
 
 /// Walks up ancestor chain to find the nearest underlying sibling HWND in an enclosing ZStack.
-private func findUnderlyingZStackSibling(for hwnd: HWND, stopAtOpaqueBackground: Bool = false) -> HWND? {
+internal func findUnderlyingZStackSibling(for hwnd: HWND, stopAtOpaqueBackground: Bool = false) -> HWND? {
     findUnderlyingZStackContext(for: hwnd, stopAtOpaqueBackground: stopAtOpaqueBackground)?.below
+}
+
+internal var win32IsCompositingZStackBackdrop = false
+
+internal func win32CompositeUnderlyingZStack(hwnd: HWND, hdc: HDC, below: HWND) {
+    var rect = RECT()
+    GetClientRect(hwnd, &rect)
+    let w = rect.right - rect.left
+    let h = rect.bottom - rect.top
+    guard w > 0, h > 0 else { return }
+
+    let saved = SaveDC(hdc)
+    defer { RestoreDC(hdc, saved) }
+
+    IntersectClipRect(hdc, 0, 0, w, h)
+
+    let bg = inheritedBackgroundColor(for: hwnd)
+    let bgBrush = CreateSolidBrush(win32_RGB(
+        UInt8(max(0, min(255, (bg.r * 255).rounded()))),
+        UInt8(max(0, min(255, (bg.g * 255).rounded()))),
+        UInt8(max(0, min(255, (bg.b * 255).rounded())))
+    ))
+    if let bgBrush {
+        FillRect(hdc, &rect, bgBrush)
+        DeleteObject(bgBrush)
+    }
+
+    var offsetPt = POINT(x: 0, y: 0)
+    _ = MapWindowPoints(below, hwnd, &offsetPt, 1)
+    win32IsCompositingZStackBackdrop = true
+    defer { win32IsCompositingZStackBackdrop = false }
+    win32RenderSubtreeToDC(hwnd: below, targetDC: hdc, offsetX: offsetPt.x, offsetY: offsetPt.y)
 }
 
 /// Returns the underlying ZStack sibling along with all visible siblings above it
@@ -9236,6 +9350,7 @@ extension OpacityView: WinRenderable {
                     guard let state, IsWindow(hwnd) else { return }
                     state.invalidateCache()
                     InvalidateRect(hwnd, nil, false)
+                    win32NotifyBackdropChanged(from: hwnd)
                 }
             }
             return hwnd
