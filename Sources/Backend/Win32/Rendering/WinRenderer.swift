@@ -11237,6 +11237,7 @@ private let shapePaintProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSub
             if let rt = state.renderTarget {
                 D2DRenderer.shared.resize(rt, width: UInt32(rect.right), height: UInt32(rect.bottom))
             }
+            InvalidateRect(hwnd, nil, false)
         }
         return DefSubclassProc(hwnd, uMsg, wParam, lParam)
 
