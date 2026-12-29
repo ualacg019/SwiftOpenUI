@@ -723,7 +723,7 @@ func registerStackClassIfNeeded(hInstance: HINSTANCE) {
     wc.lpfnWndProc = DefWindowProcW
     wc.hInstance = hInstance
     wc.hCursor = LoadCursorW(nil, win32_IDC_ARROW())
-    wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW)
+    wc.hbrBackground = nil
     wc.lpszClassName = stackContainerClassName
 
     RegisterClassExW(&wc)

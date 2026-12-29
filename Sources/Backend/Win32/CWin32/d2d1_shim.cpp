@@ -18,9 +18,11 @@
 // Convenience macros for casting opaque handles to COM types
 #define AS_FACTORY(p)       reinterpret_cast<ID2D1Factory *>(p)
 #define AS_HWND_TARGET(p)   reinterpret_cast<ID2D1HwndRenderTarget *>(p)
+#define AS_DC_TARGET(p)     reinterpret_cast<ID2D1DCRenderTarget *>(p)
 #define AS_TARGET(p)        reinterpret_cast<ID2D1RenderTarget *>(p)
 #define AS_BRUSH(p)         reinterpret_cast<ID2D1Brush *>(p)
 #define AS_SOLID_BRUSH(p)   reinterpret_cast<ID2D1SolidColorBrush *>(p)
+#define AS_BITMAP(p)        reinterpret_cast<ID2D1Bitmap *>(p)
 
 static const IID kIID_ID2D1Factory = __uuidof(ID2D1Factory);
 
@@ -795,4 +797,79 @@ void d2d1_RenderTarget_SetTransform(
 
 void d2d1_RenderTarget_SetTransformIdentity(D2DRenderTarget target) {
     AS_TARGET(target)->SetTransform(D2D1::IdentityMatrix());
+}
+
+// --- DCRenderTarget ---
+
+HRESULT d2d1_Factory_CreateDCRenderTarget(
+    D2DFactory factory,
+    D2DRenderTarget *ppTarget
+) {
+    auto f = AS_FACTORY(factory);
+    D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f,
+        96.0f,
+        D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+        D2D1_FEATURE_LEVEL_DEFAULT
+    );
+    return f->CreateDCRenderTarget(
+        &rtProps,
+        reinterpret_cast<ID2D1DCRenderTarget **>(ppTarget)
+    );
+}
+
+HRESULT d2d1_DCRenderTarget_BindDC(
+    D2DRenderTarget target,
+    HDC hdc,
+    const RECT *subRect
+) {
+    return AS_DC_TARGET(target)->BindDC(hdc, subRect);
+}
+
+void d2d1_DCRenderTarget_Release(D2DRenderTarget target) {
+    if (target) AS_DC_TARGET(target)->Release();
+}
+
+// --- Bitmap ---
+
+HRESULT d2d1_RenderTarget_CreateBitmapFromBGRA(
+    D2DRenderTarget target,
+    UINT32 width,
+    UINT32 height,
+    const BYTE *pixels,
+    UINT32 pitch,
+    D2DBitmap *ppBitmap
+) {
+    D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+        96.0f,
+        96.0f
+    );
+    return AS_TARGET(target)->CreateBitmap(
+        D2D1::SizeU(width, height),
+        pixels,
+        pitch,
+        props,
+        reinterpret_cast<ID2D1Bitmap **>(ppBitmap)
+    );
+}
+
+void d2d1_RenderTarget_DrawBitmap(
+    D2DRenderTarget target,
+    D2DBitmap bitmap,
+    float x, float y, float width, float height,
+    float opacity
+) {
+    AS_TARGET(target)->DrawBitmap(
+        AS_BITMAP(bitmap),
+        D2D1::RectF(x, y, x + width, y + height),
+        opacity,
+        D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+    );
+}
+
+void d2d1_Bitmap_Release(D2DBitmap bitmap) {
+    if (bitmap) AS_BITMAP(bitmap)->Release();
 }

@@ -111,7 +111,7 @@ extension WindowGroup: Win32WindowRenderable {
             RegisterClassExW(&wc)
         }
 
-        var style = DWORD(WS_OVERLAPPEDWINDOW)
+        var style = DWORD(WS_OVERLAPPEDWINDOW) | DWORD(WS_CLIPCHILDREN)
         switch windowResizeBehavior ?? .automatic {
         case .automatic:
             if case .contentFixed = windowSizing {
@@ -906,7 +906,7 @@ extension Window: Win32WindowRenderable {
             RegisterClassExW(&wc)
         }
 
-        let style = DWORD(WS_OVERLAPPEDWINDOW)
+        let style = DWORD(WS_OVERLAPPEDWINDOW) | DWORD(WS_CLIPCHILDREN)
         let clientW = pxForNewWindow(defaultWindowWidth ?? 400)
         let clientH = pxForNewWindow(defaultWindowHeight ?? 300)
         let windowSize = adjustedWindowSize(

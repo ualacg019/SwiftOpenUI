@@ -865,6 +865,22 @@ class D2DSurfaceState {
         if hr < 0 { cleanup() }
     }
 
+    func paintToDC(_ hdc: HDC) {
+        var rect = RECT()
+        GetClientRect(hwnd, &rect)
+        let cw = rect.right - rect.left
+        let ch = rect.bottom - rect.top
+        let w = Float(cw)
+        let h = Float(ch)
+        guard cw > 0, ch > 0 else { return }
+
+        D2DRenderer.shared.renderToDC(hdc, width: cw, height: ch) { rt, brush in
+            let (bgR, bgG, bgB) = backgroundCache.color(for: hwnd)
+            d2d1_RenderTarget_Clear(rt, bgR, bgG, bgB, 1.0)
+            drawContent(rt, brush, w, h, currentOpacity, currentScale)
+        }
+    }
+
     func cleanup() {
         if let b = brush { D2DRenderer.shared.releaseBrush(b); brush = nil }
         if let rt = renderTarget { D2DRenderer.shared.releaseRenderTarget(rt); renderTarget = nil }
@@ -976,6 +992,11 @@ private let d2dSurfaceProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSub
         // Start animation after first paint if needed
         if state.animationProgress < 1.0 && state.animationStartTime == 0 {
             state.startAnimation()
+        }
+        return 0
+    case UINT(WM_PRINTCLIENT):
+        if let hdc = HDC(bitPattern: Int(bitPattern: UInt(wParam))) {
+            state.paintToDC(hdc)
         }
         return 0
     case UINT(WM_TIMER):

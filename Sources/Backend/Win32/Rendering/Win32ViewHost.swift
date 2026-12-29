@@ -195,12 +195,7 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
     public func scheduleRebuild() {
         lock.lock()
         let currentAnim = getCurrentAnimation()
-        guard isContainerAlive else {
-            lock.unlock()
-            return
-        }
-        if interactiveUpdateDepth > 0 {
-            rebuildDeferredDuringInteraction = true
+        if !isContainerAlive {
             lock.unlock()
             return
         }
@@ -352,7 +347,6 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
 
     /// Perform the rebuild.
     public func rebuild() {
-        invalidateInheritedBackgrounds()
         lock.lock()
         scheduled = false
         guard isContainerAlive else {
@@ -382,11 +376,6 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
             return
         }
 
-        SendMessageW(container, UINT(WM_SETREDRAW), 0, 0)
-
-        let inputState = saveInputState(in: container)
-        let outlineStates = saveOutlineTreeStates(in: container)
-
         let previousEnv = getCurrentEnvironment()
         defer { setCurrentEnvironment(previousEnv) }
         installEffectiveEnvironment()
@@ -402,7 +391,38 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
         }
         defer { setCurrentAnimation(previousAnim) }
 
+        // Narrow mutation path: try text/color/Canvas in-place update BEFORE
+        // freezing redraws or erasing children so animations (e.g. 20–60 FPS
+        // Canvas ticks) never flicker the enclosing container.
+        // Skipped when withObservationTracking's onChange fired — the
+        // narrow path returns without re-running body under
+        // withObservationTracking, which would leave @Observable
+        // subscriptions dead after the first change.
+        if !fromObservation, tryTextColorMutationRebuild() {
+            win32NotifyBackdropChanged(from: container)
+            return
+        }
+
+        // Only defer destructive rebuilds while an interactive control owns
+        // SetCapture; the non-destructive fast-path above already ran so live
+        // DragGesture / Canvas updates stay responsive without losing capture.
+        lock.lock()
+        if interactiveUpdateDepth > 0 {
+            rebuildDeferredDuringInteraction = true
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        invalidateInheritedBackgrounds()
+        SendMessageW(container, UINT(WM_SETREDRAW), 0, 0)
+
+        let inputState = saveInputState(in: container)
+        let outlineStates = saveOutlineTreeStates(in: container)
+        let scrollStates = saveScrollStates(in: container)
+
         defer {
+            restoreScrollStates(scrollStates, in: container)
             restoreOutlineTreeStates(outlineStates, in: container)
             restoreEditStates(inputState.editStates, in: container)
 
@@ -412,17 +432,8 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
 
             SendMessageW(container, UINT(WM_SETREDRAW), 1, 0)
             RedrawWindow(container, nil, nil,
-                         UINT(RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN))
-        }
-
-        // Narrow mutation path: try text/color in-place update.
-        // Skipped when withObservationTracking's onChange fired — the
-        // narrow path returns without re-running body under
-        // withObservationTracking, which would leave @Observable
-        // subscriptions dead after the first change. Fall through to
-        // the full rebuild so observation re-registers.
-        if !fromObservation, tryTextColorMutationRebuild() {
-            return
+                         UINT(RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN))
+            win32NotifyBackdropChanged(from: container)
         }
 
         isRebuilding = true
@@ -716,7 +727,7 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
         wc.lpfnWndProc = containerWndProc
         wc.hInstance = hInstance
         wc.hCursor = LoadCursorW(nil, win32_IDC_ARROW())
-        wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW)
+        wc.hbrBackground = nil
         wc.lpszClassName = containerClassName
 
         RegisterClassExW(&wc)

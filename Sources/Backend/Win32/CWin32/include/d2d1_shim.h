@@ -28,6 +28,7 @@
 typedef struct D2DFactoryImpl *D2DFactory;
 typedef struct D2DRenderTargetImpl *D2DRenderTarget;
 typedef struct D2DBrushImpl *D2DBrush;
+typedef struct D2DBitmapImpl *D2DBitmap;
 typedef struct DWriteFactoryImpl *DWriteFactory;
 typedef struct DWriteTextFormatImpl *DWriteTextFormat;
 typedef struct DWriteTextLayoutImpl *DWriteTextLayout;
@@ -50,6 +51,35 @@ HRESULT d2d1_Factory_CreateHwndRenderTarget(
 );
 void d2d1_HwndRenderTarget_Release(D2DRenderTarget target);
 HRESULT d2d1_HwndRenderTarget_Resize(D2DRenderTarget target, UINT32 width, UINT32 height);
+
+// DCRenderTarget (off-screen rendering to an HDC for WM_PRINTCLIENT / backdrop capture)
+HRESULT d2d1_Factory_CreateDCRenderTarget(
+    D2DFactory factory,
+    D2DRenderTarget *ppTarget
+);
+HRESULT d2d1_DCRenderTarget_BindDC(
+    D2DRenderTarget target,
+    HDC hdc,
+    const RECT *subRect
+);
+void d2d1_DCRenderTarget_Release(D2DRenderTarget target);
+
+// Bitmap (for compositing captured off-screen backdrops inside Canvas)
+HRESULT d2d1_RenderTarget_CreateBitmapFromBGRA(
+    D2DRenderTarget target,
+    UINT32 width,
+    UINT32 height,
+    const BYTE *pixels,
+    UINT32 pitch,
+    D2DBitmap *ppBitmap
+);
+void d2d1_RenderTarget_DrawBitmap(
+    D2DRenderTarget target,
+    D2DBitmap bitmap,
+    float x, float y, float width, float height,
+    float opacity
+);
+void d2d1_Bitmap_Release(D2DBitmap bitmap);
 
 // Drawing
 void d2d1_RenderTarget_BeginDraw(D2DRenderTarget target);

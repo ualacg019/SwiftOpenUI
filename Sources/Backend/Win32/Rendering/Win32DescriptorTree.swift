@@ -15,6 +15,7 @@ public enum Win32DescriptorKind: Equatable {
     case font
     case spacer
     case text
+    case textField
     case color
     case frame
     case foregroundColor
@@ -27,6 +28,11 @@ public enum Win32DescriptorKind: Equatable {
 
 public struct Win32TextDescriptor: Equatable {
     public let content: String
+}
+
+public struct Win32TextFieldDescriptor: Equatable {
+    public let title: String
+    public let text: String
 }
 
 public struct Win32ColorDescriptor: Equatable {
@@ -139,6 +145,7 @@ public enum Win32DescriptorProps: Equatable {
     case canvas(Win32CanvasDescriptor)
     case font(Win32FontDescriptor)
     case text(Win32TextDescriptor)
+    case textField(Win32TextFieldDescriptor)
     case color(Win32ColorDescriptor)
     case frame(Win32FrameDescriptor)
     case foregroundColor(Win32ColorDescriptor)
@@ -270,6 +277,7 @@ public enum Win32DescriptorUpdateIntent: Equatable {
     case sliderConfiguration
     case sliderValue
     case textContent
+    case textFieldContent
     case vStackLayout
     case zStackLayout
 }
@@ -503,6 +511,7 @@ public func winCanApplyTextColorHostMutation(plan: Win32DescriptorPlan) -> Bool 
         // by the descriptor layer but NOT eligible for the narrow mutation path
         // until real Win32 mutation hooks exist for them.
         guard plan.updateIntent == .textContent
+                || plan.updateIntent == .textFieldContent
                 || plan.updateIntent == .colorFill
                 || plan.updateIntent == .canvasContent else {
             return false
@@ -678,6 +687,7 @@ public func winAllSlotsValid(action: Win32ExecutorAction) -> Bool {
     switch action.kind {
     case .update:
         if action.updateIntent == .textContent
+            || action.updateIntent == .textFieldContent
             || action.updateIntent == .colorFill
             || action.updateIntent == .canvasContent {
             guard let slotID = action.resultingNode.nativeSlotID ?? action.previousNode?.nativeSlotID,
@@ -724,6 +734,11 @@ public func winSetTextContent(nativeSlotID: Int, text: String) -> Bool {
     return winSetTextContent(hwnd: hwnd, text: text)
 }
 
+public func winSetTextFieldContent(nativeSlotID: Int, text: String) -> Bool {
+    guard let hwnd = HWND(bitPattern: nativeSlotID) else { return false }
+    return win32UpdateTextFieldContent(hwnd: hwnd, text: text)
+}
+
 public func winSetCanvasContent(nativeSlotID: Int, payload: Win32CanvasPayload) -> Bool {
     guard let hwnd = HWND(bitPattern: nativeSlotID) else { return false }
     return win32UpdateCanvasState(
@@ -765,6 +780,8 @@ private func winApplyHook(action: Win32ExecutorAction,
             return winApplySliderValueHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .textContent:
             return winApplyTextContentHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
+        case .textFieldContent:
+            return winApplyTextFieldContentHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .vStackLayout:
             return winApplyVStackLayoutHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .zStackLayout:
@@ -871,6 +888,8 @@ private func winHostedNodeKind(for descriptorKind: Win32DescriptorKind) -> Win32
         return .canvas
     case .text:
         return .text
+    case .textField:
+        return .textField
     case .color:
         return .color
     default:
@@ -880,7 +899,7 @@ private func winHostedNodeKind(for descriptorKind: Win32DescriptorKind) -> Win32
 
 private func winSupportsNativeSlotCapture(_ kind: Win32HostedNodeKind) -> Bool {
     switch kind {
-    case .canvas, .text, .color:
+    case .canvas, .text, .textField, .color:
         return true
     default:
         return false
@@ -926,6 +945,8 @@ private func winUpdateIntent(old: Win32DescriptorNode,
             : .sliderConfiguration
     case .text:
         return .textContent
+    case .textField:
+        return .textFieldContent
     case .vStack:
         return .vStackLayout
     case .zStack:
@@ -1023,6 +1044,26 @@ private func winApplyTextContentHook(action: Win32ExecutorAction,
     return winUpdatedHookResult(
         action: action,
         intent: .textContent,
+        performMutation: performMutation,
+        mutationSucceeded: mutationSucceeded,
+        canvasPayloadsByIdentity: canvasPayloadsByIdentity
+    )
+}
+
+private func winApplyTextFieldContentHook(action: Win32ExecutorAction,
+                                          performMutation: Bool,
+                                          canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    var mutationSucceeded = true
+    if performMutation,
+       case let .textField(tfDescriptor) = action.currentDescriptor.props,
+       let nativeSlotID = action.resultingNode.nativeSlotID ?? action.previousNode?.nativeSlotID {
+        mutationSucceeded = winSetTextFieldContent(nativeSlotID: nativeSlotID, text: tfDescriptor.text)
+    } else if performMutation {
+        mutationSucceeded = false
+    }
+    return winUpdatedHookResult(
+        action: action,
+        intent: .textFieldContent,
         performMutation: performMutation,
         mutationSucceeded: mutationSucceeded,
         canvasPayloadsByIdentity: canvasPayloadsByIdentity

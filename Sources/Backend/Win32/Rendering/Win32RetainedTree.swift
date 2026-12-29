@@ -16,6 +16,7 @@ public enum Win32HostedNodeKind: String {
     case padding
     case slider
     case text
+    case textField
     case unknown
     case vStack
     case zStack
@@ -52,6 +53,7 @@ private func hostedNodeKindCode(_ kind: Win32HostedNodeKind) -> Int {
     case .padding: return 7
     case .slider: return 8
     case .text: return 9
+    case .textField: return 15
     case .unknown: return 10
     case .vStack: return 11
     case .zStack: return 12
@@ -71,6 +73,7 @@ private func hostedNodeKind(from code: Int) -> Win32HostedNodeKind {
     case 7: return .padding
     case 8: return .slider
     case 9: return .text
+    case 15: return .textField
     case 11: return .vStack
     case 12: return .zStack
     default: return .unknown

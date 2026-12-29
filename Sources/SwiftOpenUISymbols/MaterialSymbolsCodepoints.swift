@@ -101,6 +101,8 @@ public enum MaterialSymbolsCodepoints {
 
         // UI primitives
         "apartment":           0xEA40,
+        "bar_chart":           0xE26B,
+        "book":                0xE865,
         "bookmark":            0xE866,
         "calendar_today":      0xE935,
         "library_books":       0xE02F,
