@@ -456,6 +456,12 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
             }
 
             SendMessageW(container, UINT(WM_SETREDRAW), 1, 0)
+            let isCompositedRoot = rootWindow.map {
+                (win32_GetWindowLongPtrW($0, GWL_EXSTYLE) & LONG_PTR(WS_EX_COMPOSITED)) != 0
+            } ?? false
+            let redrawFlags = isCompositedRoot
+                ? UINT(RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN)
+                : UINT(RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN)
             var redrewParent = false
             if let parentHwnd, hasOldRect {
                 var newScreenRect = RECT()
@@ -472,23 +478,13 @@ public class Win32ViewHost: AnyViewHost, DependencyTrackingHost {
                     if rectChanged || oldHadRegion != hasMirroredRegion || currentChild == nil {
                         var dirtyRect = RECT()
                         UnionRect(&dirtyRect, &oldRectInParent, &newRectInParent)
-                        RedrawWindow(
-                            parentHwnd,
-                            &dirtyRect,
-                            nil,
-                            UINT(RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN)
-                        )
+                        RedrawWindow(parentHwnd, &dirtyRect, nil, redrawFlags)
                         redrewParent = true
                     }
                 }
             }
             if !redrewParent {
-                RedrawWindow(
-                    container,
-                    nil,
-                    nil,
-                    UINT(RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN)
-                )
+                RedrawWindow(container, nil, nil, redrawFlags)
             }
             win32NotifyBackdropChanged(from: container)
         }

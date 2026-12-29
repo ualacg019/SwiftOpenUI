@@ -749,8 +749,6 @@ private let d2dAnimFrameMs: UInt32 = 16  // ~60 fps
 class D2DSurfaceState {
     var backgroundCache = InheritedBackgroundCache()
     let hwnd: HWND
-    var renderTarget: D2DRenderTarget?
-    var brush: D2DBrush?
     /// (target, brush, width, height, opacity, scale)
     let drawContent: (D2DRenderTarget, D2DBrush, Float, Float, Float, Float) -> Void
 
@@ -812,59 +810,6 @@ class D2DSurfaceState {
         }
     }
 
-    func ensureTarget(width: UInt32, height: UInt32) {
-        if renderTarget == nil && width > 0 && height > 0 {
-            renderTarget = D2DRenderer.shared.createRenderTarget(for: hwnd, width: width, height: height)
-            if let rt = renderTarget {
-                brush = D2DRenderer.shared.createBrush(rt, r: 0, g: 0, b: 0)
-            }
-        }
-    }
-
-    func resize(width: UInt32, height: UInt32) {
-        if let rt = renderTarget, width > 0, height > 0 {
-            D2DRenderer.shared.resize(rt, width: width, height: height)
-        }
-    }
-
-    func paint() {
-        if renderTarget == nil {
-            var r = RECT()
-            GetClientRect(hwnd, &r)
-            ensureTarget(width: UInt32(r.right), height: UInt32(r.bottom))
-        }
-        guard let rt = renderTarget, let brush = brush else { return }
-
-        var rect = RECT()
-        GetClientRect(hwnd, &rect)
-        let w = Float(rect.right - rect.left)
-        let h = Float(rect.bottom - rect.top)
-        guard w > 0, h > 0 else { return }
-
-        d2d1_RenderTarget_BeginDraw(rt)
-        // Clear with inherited parent background so rotated/styled D2D views blend seamlessly
-        let (bgR, bgG, bgB) = backgroundCache.color(for: hwnd)
-        d2d1_RenderTarget_Clear(rt, bgR, bgG, bgB, 1.0)
-
-        // Draw with current (possibly animated) opacity and scale
-        // For scale: adjust the drawing area so content renders larger/smaller
-        if currentScale != 1.0 {
-            // Center the scaled content in the surface
-            let scaledW = w / currentScale
-            let scaledH = h / currentScale
-            let offsetX = (w - scaledW) / 2
-            let offsetY = (h - scaledH) / 2
-            // We can't truly scale the render target, but we can use
-            // a different font size for text. The drawContent callback
-            // handles this via the captured scale value.
-            _ = (offsetX, offsetY) // available for future transform use
-        }
-        drawContent(rt, brush, w, h, currentOpacity, currentScale)
-
-        let hr = d2d1_RenderTarget_EndDraw(rt)
-        if hr < 0 { cleanup() }
-    }
-
     func paintToDC(_ hdc: HDC) {
         var rect = RECT()
         GetClientRect(hwnd, &rect)
@@ -880,13 +825,6 @@ class D2DSurfaceState {
             drawContent(rt, brush, w, h, currentOpacity, currentScale)
         }
     }
-
-    func cleanup() {
-        if let b = brush { D2DRenderer.shared.releaseBrush(b); brush = nil }
-        if let rt = renderTarget { D2DRenderer.shared.releaseRenderTarget(rt); renderTarget = nil }
-    }
-
-    deinit { cleanup() }
 }
 
 /// Create a D2D surface HWND for rendering a view with opacity and/or scale.
@@ -981,14 +919,14 @@ private let d2dSurfaceProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSub
 
     switch uMsg {
     case UINT(WM_SIZE):
-        var rect = RECT()
-        GetClientRect(hwnd, &rect)
-        state.ensureTarget(width: UInt32(rect.right), height: UInt32(rect.bottom))
-        state.resize(width: UInt32(rect.right), height: UInt32(rect.bottom))
+        InvalidateRect(hwnd, nil, false)
         return DefSubclassProc(hwnd, uMsg, wParam, lParam)
     case UINT(WM_PAINT):
-        state.paint()
-        _ = ValidateRect(hwnd, nil)
+        var ps = PAINTSTRUCT()
+        if let hdc = BeginPaint(hwnd, &ps) {
+            state.paintToDC(hdc)
+        }
+        EndPaint(hwnd, &ps)
         // Start animation after first paint if needed
         if state.animationProgress < 1.0 && state.animationStartTime == 0 {
             state.startAnimation()

@@ -6494,6 +6494,146 @@ extension Win32RenderTests {
         XCTAssertLessThan(r, 60, "VStack over scrim must not paint solid white (r=\(r), g=\(g), b=\(b))")
         XCTAssertGreaterThan(g, r + 40, "VStack over scrim should show darkened green backdrop (r=\(r), g=\(g), b=\(b))")
     }
+
+    func testTextOverTranslucentScrimNeverPaintsWhiteAfterFontAndTextUpdate() throws {
+        let win = CreateWindowExW(
+            0,
+            win32_WC_STATIC(),
+            nil,
+            DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+            -2400, -2400, 240, 140,
+            nil, nil, GetModuleHandleW(nil), nil
+        )!
+        defer { DestroyWindow(win) }
+        ShowWindow(win, SW_SHOWNA)
+
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let zstack = try XCTUnwrap(winRenderView(
+            ZStack(alignment: .center) {
+                Color.green.frame(width: 240, height: 140)
+                ZStack(alignment: .center) {
+                    VStack(spacing: 0) { Color.black }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .opacity(0.6)
+                    VStack(spacing: 8) {
+                        Text("Abriendo…")
+                            .foregroundColor(.white)
+                    }
+                    .frame(width: 180, height: 40)
+                }
+                .frame(width: 240, height: 140)
+            },
+            in: ctx
+        ))
+        SetWindowPos(zstack, nil, 0, 0, 240, 140, UINT(SWP_NOZORDER))
+        UpdateWindow(win)
+
+        let label = try XCTUnwrap(findWindowByClass(in: zstack, className: "Static"))
+        let font = "Segoe UI".withCString(encodedAs: UTF16.self) { ptr in
+            CreateFontW(-12, 0, 0, 0, FW_REGULAR, 0, 0, 0,
+                        DWORD(DEFAULT_CHARSET), DWORD(OUT_DEFAULT_PRECIS),
+                        DWORD(CLIP_DEFAULT_PRECIS), DWORD(CLEARTYPE_QUALITY),
+                        DWORD(DEFAULT_PITCH) | DWORD(FF_DONTCARE), ptr)
+        }
+        defer { if let font { DeleteObject(font) } }
+        if let font {
+            SendMessageW(label, UINT(WM_SETFONT), WPARAM(UInt(bitPattern: font)), 1)
+        }
+        "Abriendo libro…".withCString(encodedAs: UTF16.self) { ptr in
+            _ = SetWindowTextW(label, ptr)
+        }
+        UpdateWindow(win)
+
+        var labelRect = RECT()
+        GetClientRect(label, &labelRect)
+        let lw = labelRect.right - labelRect.left
+        let lh = labelRect.bottom - labelRect.top
+        XCTAssertGreaterThan(lw, 2)
+        XCTAssertGreaterThan(lh, 2)
+
+        guard let captured = win32CaptureSubtreeToDIB(
+            below: zstack,
+            relativeTo: label,
+            width: lw,
+            height: lh,
+            fallbackBG: (r: 1, g: 1, b: 1)
+        ) else {
+            XCTFail("win32CaptureSubtreeToDIB failed")
+            return
+        }
+        defer { DeleteObject(captured.bitmap) }
+
+        let pixels = captured.pixels.assumingMemoryBound(to: UInt8.self)
+        let idx = (1 * Int(lw) + (Int(lw) - 1)) * 4 // top-right corner pixel inside Static bounds
+        let b = Int(pixels[idx + 0])
+        let g = Int(pixels[idx + 1])
+        let r = Int(pixels[idx + 2])
+        XCTAssertLessThan(r, 60, "Static text background over scrim must not flash white after WM_SETFONT/WM_SETTEXT (r=\(r), g=\(g), b=\(b))")
+        XCTAssertGreaterThan(g, r + 40, "Static text background over scrim should composite darkened green (r=\(r), g=\(g), b=\(b))")
+    }
+
+    func testCompositedWindowPaintsD2DButtonShapeAndCanvas() throws {
+        registerStackClassIfNeeded(hInstance: GetModuleHandleW(nil)!)
+        let win = try XCTUnwrap(
+            CreateWindowExW(
+                DWORD(WS_EX_COMPOSITED),
+                stackContainerClassName,
+                nil,
+                DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+                -2400, -2400, 240, 180,
+                nil, nil, GetModuleHandleW(nil), nil
+            ),
+            "CreateWindowExW(WS_EX_COMPOSITED) failed with error \(GetLastError())"
+        )
+        defer { DestroyWindow(win) }
+
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let root = try XCTUnwrap(winRenderView(
+            VStack(spacing: 8) {
+                Button("OK") {}
+                    .buttonStyle(.borderedProminent)
+                Rectangle()
+                    .fill(Color.red)
+                    .frame(width: 80, height: 24)
+                Canvas(width: 60, height: 40) { c, w, h in
+                    c.setColor(r: 0, g: 0, b: 1, a: 1)
+                    c.rectangle(x: 0, y: 0, width: Double(w), height: Double(h))
+                    c.fill()
+                }
+            }
+            .frame(width: 240, height: 180),
+            in: ctx
+        ))
+        SetWindowPos(root, nil, 0, 0, 240, 180, UINT(SWP_NOZORDER))
+        ShowWindow(win, SW_SHOWNA)
+        UpdateWindow(win)
+
+        guard let captured = win32CaptureSubtreeToDIB(
+            below: root,
+            relativeTo: root,
+            width: 240,
+            height: 180,
+            fallbackBG: (r: 1, g: 1, b: 1)
+        ) else {
+            XCTFail("win32CaptureSubtreeToDIB failed")
+            return
+        }
+        defer { DeleteObject(captured.bitmap) }
+
+        let pixels = captured.pixels.assumingMemoryBound(to: UInt8.self)
+        var sawRed = false
+        var sawBlue = false
+        for i in stride(from: 0, to: 240 * 180 * 4, by: 4) {
+            let b = Int(pixels[i + 0])
+            let g = Int(pixels[i + 1])
+            let r = Int(pixels[i + 2])
+            if r > 200 && g < 60 && b < 60 { sawRed = true }
+            if b > 200 && r < 60 && g < 60 { sawBlue = true }
+            if sawRed && sawBlue { break }
+        }
+        XCTAssertTrue(sawRed, "Composited window must paint red Shape via renderToDC")
+        XCTAssertTrue(sawBlue, "Composited window must paint blue Canvas via renderToDC")
+    }
 }
 
 private struct LiveDragCanvasTestView: View {

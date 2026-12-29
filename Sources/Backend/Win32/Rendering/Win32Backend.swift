@@ -83,9 +83,14 @@ private final class MainWindowState {
     }
 }
 
-private func adjustedWindowSize(clientWidth: Int32, clientHeight: Int32, style: DWORD) -> (Int32, Int32) {
+private func adjustedWindowSize(
+    clientWidth: Int32,
+    clientHeight: Int32,
+    style: DWORD,
+    exStyle: DWORD = 0
+) -> (Int32, Int32) {
     var rect = RECT(left: 0, top: 0, right: LONG(clientWidth), bottom: LONG(clientHeight))
-    AdjustWindowRectEx(&rect, style, false, 0)
+    AdjustWindowRectEx(&rect, style, false, exStyle)
     return (rect.right - rect.left, rect.bottom - rect.top)
 }
 
@@ -142,7 +147,7 @@ extension WindowGroup: Win32WindowRenderable {
         let hwnd = titleWide.withUnsafeBufferPointer { titlePtr in
             className.withUnsafeBufferPointer { classPtr in
                 CreateWindowExW(
-                    0,
+                    DWORD(WS_EX_COMPOSITED),
                     classPtr.baseAddress!,
                     titlePtr.baseAddress!,
                     style,
@@ -907,16 +912,17 @@ extension Window: Win32WindowRenderable {
         }
 
         let style = DWORD(WS_OVERLAPPEDWINDOW) | DWORD(WS_CLIPCHILDREN)
+        let exStyle = DWORD(WS_EX_COMPOSITED)
         let clientW = pxForNewWindow(defaultWindowWidth ?? 400)
         let clientH = pxForNewWindow(defaultWindowHeight ?? 300)
         let windowSize = adjustedWindowSize(
-            clientWidth: clientW, clientHeight: clientH, style: style)
+            clientWidth: clientW, clientHeight: clientH, style: style, exStyle: exStyle)
 
         let titleWide: [WCHAR] = Array(title.utf16) + [0]
         let hwnd = titleWide.withUnsafeBufferPointer { titlePtr in
             classNameWide.withUnsafeBufferPointer { classPtr in
                 CreateWindowExW(
-                    0,
+                    exStyle,
                     classPtr.baseAddress!,
                     titlePtr.baseAddress!,
                     style,

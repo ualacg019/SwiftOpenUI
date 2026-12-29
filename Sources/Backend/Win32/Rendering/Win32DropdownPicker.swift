@@ -37,8 +37,6 @@ private final class DropdownTriggerState {
     let rowHeight: Int32
 
     var hovered = false
-    var renderTarget: D2DRenderTarget?
-    var brush: D2DBrush?
 
     // Non-nil while the popup is open. Retained here so it outlives the
     // click that opened it; cleared when the popup closes.
@@ -65,27 +63,20 @@ private final class DropdownTriggerState {
         return options[selected]
     }
 
-    func ensureTarget() {
+    func paintToDC(_ hdc: HDC) {
         var r = RECT(); GetClientRect(hwnd, &r)
-        let w = UInt32(max(1, r.right)); let h = UInt32(max(1, r.bottom))
-        if renderTarget == nil {
-            renderTarget = D2DRenderer.shared.createRenderTarget(for: hwnd, width: w, height: h)
-            if let rt = renderTarget { brush = D2DRenderer.shared.createBrush(rt, r: 0, g: 0, b: 0) }
-        } else if let rt = renderTarget {
-            D2DRenderer.shared.resize(rt, width: w, height: h)
+        let cw = r.right - r.left
+        let ch = r.bottom - r.top
+        guard cw > 0, ch > 0 else { return }
+        D2DRenderer.shared.renderToDC(hdc, width: cw, height: ch) { rt, brush in
+            drawInto(rt: rt, brush: brush, w: Float(cw), h: Float(ch))
         }
     }
 
-    func paint() {
-        ensureTarget()
-        guard let rt = renderTarget, let brush = brush else { return }
-        var r = RECT(); GetClientRect(hwnd, &r)
-        let w = Float(r.right), h = Float(r.bottom)
-        guard w > 0, h > 0 else { return }
+    private func drawInto(rt: D2DRenderTarget, brush: D2DBrush, w: Float, h: Float) {
         let enabled = IsWindowEnabled(hwnd)
         let cr = Float(pxExact(5, for: hwnd))
 
-        d2d1_RenderTarget_BeginDraw(rt)
         // Background (parent inherited color under the rounded rect).
         let bg = inheritedBackground(hwnd)
         d2d1_RenderTarget_Clear(rt, bg.r, bg.g, bg.b, 1)
@@ -132,14 +123,7 @@ private final class DropdownTriggerState {
             d2d1_SolidColorBrush_SetColor(brush, 0.0, 0.48, 1.0, 0.65)
             d2d1_RenderTarget_DrawRoundedRectangle(rt, brush, 2, 2, w - 4, h - 4, cr - 1, cr - 1, 1.5)
         }
-        _ = d2d1_RenderTarget_EndDraw(rt)
     }
-
-    func cleanup() {
-        if let b = brush { D2DRenderer.shared.releaseBrush(b); brush = nil }
-        if let rt = renderTarget { D2DRenderer.shared.releaseRenderTarget(rt); renderTarget = nil }
-    }
-    deinit { cleanup() }
 }
 
 // MARK: - Popup state
@@ -158,9 +142,6 @@ private final class DropdownPopupState {
     /// Invoked (once) when the popup closes for any reason.
     let onClose: () -> Void
     var closed = false
-
-    var renderTarget: D2DRenderTarget?
-    var brush: D2DBrush?
 
     init(hwnd: HWND, triggerHwnd: HWND, options: [String], selected: Int,
          itemWidth: Int32, itemHeight: Int32,
@@ -182,24 +163,19 @@ private final class DropdownPopupState {
         return (idx >= 0 && idx < options.count) ? idx : -1
     }
 
-    func ensureTarget() {
+    func paintToDC(_ hdc: HDC) {
         var r = RECT(); GetClientRect(hwnd, &r)
-        let w = UInt32(max(1, r.right)); let h = UInt32(max(1, r.bottom))
-        if renderTarget == nil {
-            renderTarget = D2DRenderer.shared.createRenderTarget(for: hwnd, width: w, height: h)
-            if let rt = renderTarget { brush = D2DRenderer.shared.createBrush(rt, r: 0, g: 0, b: 0) }
+        let cw = r.right - r.left
+        let ch = r.bottom - r.top
+        guard cw > 0, ch > 0 else { return }
+        D2DRenderer.shared.renderToDC(hdc, width: cw, height: ch) { rt, brush in
+            drawInto(rt: rt, brush: brush, w: Float(cw), h: Float(ch))
         }
     }
 
-    func paint() {
-        ensureTarget()
-        guard let rt = renderTarget, let brush = brush else { return }
-        var r = RECT(); GetClientRect(hwnd, &r)
-        let w = Float(r.right), h = Float(r.bottom)
-        guard w > 0, h > 0 else { return }
+    private func drawInto(rt: D2DRenderTarget, brush: D2DBrush, w: Float, h: Float) {
         let cr = Float(pxExact(6, for: hwnd))
 
-        d2d1_RenderTarget_BeginDraw(rt)
         d2d1_RenderTarget_Clear(rt, 1, 1, 1, 1)
 
         // Card background + border.
@@ -234,7 +210,6 @@ private final class DropdownPopupState {
                                             x: 26, y: top, width: w - 34, height: Float(itemHeight))
             }
         }
-        _ = d2d1_RenderTarget_EndDraw(rt)
     }
 
     /// Close the popup exactly once, running the close callback.
@@ -245,12 +220,6 @@ private final class DropdownPopupState {
         onClose()
         DestroyWindow(hwnd)
     }
-
-    func cleanup() {
-        if let b = brush { D2DRenderer.shared.releaseBrush(b); brush = nil }
-        if let rt = renderTarget { D2DRenderer.shared.releaseRenderTarget(rt); renderTarget = nil }
-    }
-    deinit { cleanup() }
 }
 
 /// The parent's effective background color, so a rounded control's corners
@@ -336,12 +305,22 @@ private func ddPopupStateRef(_ hwnd: HWND?) -> DropdownPopupState? {
 private let ddTriggerProc: WNDPROC = { (hwnd, uMsg, wParam, lParam) in
     switch uMsg {
     case UINT(WM_PAINT):
-        var ps = PAINTSTRUCT(); BeginPaint(hwnd, &ps)
-        ddTriggerStateRef(hwnd)?.paint()
+        var ps = PAINTSTRUCT()
+        if let hdc = BeginPaint(hwnd, &ps) {
+            ddTriggerStateRef(hwnd)?.paintToDC(hdc)
+        }
         EndPaint(hwnd, &ps)
         return 0
+    case UINT(WM_PRINTCLIENT):
+        if let hdc = HDC(bitPattern: Int(bitPattern: UInt(wParam))) {
+            ddTriggerStateRef(hwnd)?.paintToDC(hdc)
+        }
+        return 0
+    case UINT(WM_ERASEBKGND):
+        return 1
     case UINT(WM_SIZE):
-        ddTriggerStateRef(hwnd)?.paint(); return 0
+        InvalidateRect(hwnd, nil, false)
+        return 0
     case UINT(WM_GETDLGCODE):
         return LRESULT(DLGC_WANTARROWS | DLGC_WANTCHARS)
     case UINT(WM_MOUSEMOVE):
@@ -501,10 +480,19 @@ private func ddTogglePopup(_ s: DropdownTriggerState) {
 private let ddPopupProc: WNDPROC = { (hwnd, uMsg, wParam, lParam) in
     switch uMsg {
     case UINT(WM_PAINT):
-        var ps = PAINTSTRUCT(); BeginPaint(hwnd, &ps)
-        ddPopupStateRef(hwnd)?.paint()
+        var ps = PAINTSTRUCT()
+        if let hdc = BeginPaint(hwnd, &ps) {
+            ddPopupStateRef(hwnd)?.paintToDC(hdc)
+        }
         EndPaint(hwnd, &ps)
         return 0
+    case UINT(WM_PRINTCLIENT):
+        if let hdc = HDC(bitPattern: Int(bitPattern: UInt(wParam))) {
+            ddPopupStateRef(hwnd)?.paintToDC(hdc)
+        }
+        return 0
+    case UINT(WM_ERASEBKGND):
+        return 1
     case UINT(WM_MOUSEMOVE):
         if let s = ddPopupStateRef(hwnd) {
             let x = Int32(Int16(truncatingIfNeeded: lParam))
