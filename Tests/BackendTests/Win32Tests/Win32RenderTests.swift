@@ -6160,6 +6160,56 @@ extension Win32RenderTests {
             XCTAssertNotEqual(text, "\u{E8FD}", "SF symbol '\(sf)' should map to a real glyph, not help_outline placeholder")
         }
     }
+
+    func testEraseWithInheritedBackgroundSkipsZStackHollowBrush() throws {
+        let ctx = testContext()
+        // Outer red background -> ZStack (returns HOLLOW_BRUSH for WM_CTLCOLORSTATIC) -> inner VStack.
+        // Calling WM_ERASEBKGND on the inner VStack must NOT no-op with HOLLOW_BRUSH; it must
+        // walk past the ZStack and fill with the outer red brush.
+        let view = ZStack {
+            VStack {
+                Text("Inside ZStack")
+            }
+            .frame(width: 80, height: 60)
+        }
+        .frame(width: 100, height: 80)
+        .background(Color.red)
+
+        let root = try XCTUnwrap(winRenderView(view, in: ctx))
+        func findKind(_ hwnd: HWND, _ target: Win32HostedNodeKind) -> HWND? {
+            if hostedNodeKind(of: hwnd) == target { return hwnd }
+            var child = GetWindow(hwnd, UINT(GW_CHILD))
+            while let c = child {
+                if let found = findKind(c, target) { return found }
+                child = GetWindow(c, UINT(GW_HWNDNEXT))
+            }
+            return nil
+        }
+        let zStack = try XCTUnwrap(findKind(root, .zStack))
+        let vStack = try XCTUnwrap(findKind(zStack, .vStack))
+
+        let screenDC = GetDC(nil)!
+        defer { ReleaseDC(nil, screenDC) }
+        let memDC = CreateCompatibleDC(screenDC)!
+        defer { DeleteDC(memDC) }
+        let bmp = CreateCompatibleBitmap(screenDC, 100, 80)!
+        defer { DeleteObject(bmp) }
+        let oldBmp = SelectObject(memDC, bmp)
+        defer { SelectObject(memDC, oldBmp) }
+
+        // Pre-fill with blue so a HOLLOW_BRUSH no-op would leave blue behind.
+        var full = RECT(left: 0, top: 0, right: 100, bottom: 80)
+        let blueBrush = CreateSolidBrush(win32_RGB(0, 0, 255))!
+        FillRect(memDC, &full, blueBrush)
+        DeleteObject(blueBrush)
+
+        _ = SendMessageW(vStack, UINT(WM_ERASEBKGND), WPARAM(UInt(bitPattern: memDC)), 0)
+        let px = GetPixel(memDC, 10, 10)
+        XCTAssertGreaterThan(Int(win32_GetRValue(px)), 180,
+                             "eraseWithInheritedBackground must skip ZStack HOLLOW_BRUSH and fill with outer red background")
+        XCTAssertLessThan(Int(win32_GetBValue(px)), 80,
+                          "eraseWithInheritedBackground must not leave stale blue pixels behind")
+    }
 }
 
 private struct LiveDragCanvasTestView: View {

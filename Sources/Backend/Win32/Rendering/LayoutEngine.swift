@@ -630,18 +630,25 @@ func shouldExpandHeight(_ hwnd: HWND) -> Bool {
 
 /// Erase a wrapper/container HWND using the brush provided by its parent
 /// chain, falling back to the system window brush when no custom background
-/// is active. This keeps stretched layout wrappers visually transparent.
+/// is active. Walks past hollow brushes (`BS_NULL`, e.g. from a `ZStack`) so
+/// `FillRect` never becomes a no-op that leaves stale pixels from closed popups.
 func eraseWithInheritedBackground(hwnd: HWND, wParam: WPARAM) -> LRESULT {
     let hdc = HDC(bitPattern: Int(bitPattern: UInt(wParam)))
     var rect = RECT()
     GetClientRect(hwnd, &rect)
 
-    if let parent = GetParent(hwnd) {
+    var current = GetParent(hwnd)
+    while let parent = current {
         let brushResult = SendMessageW(parent, UINT(WM_CTLCOLORSTATIC), wParam, LPARAM(Int(bitPattern: hwnd)))
-        if let brush = HBRUSH(bitPattern: Int(brushResult)) {
-            FillRect(hdc, &rect, brush)
-            return 1
+        if brushResult != 0, let brush = HBRUSH(bitPattern: Int(brushResult)) {
+            var logBrush = LOGBRUSH()
+            GetObjectW(brush, Int32(MemoryLayout<LOGBRUSH>.size), &logBrush)
+            if logBrush.lbStyle != UINT(BS_NULL) {
+                FillRect(hdc, &rect, brush)
+                return 1
+            }
         }
+        current = GetParent(parent)
     }
 
     FillRect(hdc, &rect, GetSysColorBrush(COLOR_WINDOW))
